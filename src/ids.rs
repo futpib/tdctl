@@ -1,7 +1,43 @@
 use std::fmt;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TdlibMessageId(pub i64);
+
+impl TdlibMessageId {
+    pub fn server_id(self) -> Option<MtpMessageId> {
+        (self.0 > 0 && self.0 % (1 << 20) == 0).then(|| self.into())
+    }
+}
+
+impl fmt::Display for TdlibMessageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tdlib:{}", self.0)
+    }
+}
+
+/// Accept the compact IDs in human output and raw IDs in JSON consistently.
+/// Explicit prefixes disambiguate compact IDs divisible by 2^20 and local IDs.
+impl FromStr for TdlibMessageId {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let (kind, number) = input.split_once(':').unwrap_or(("auto", input));
+        let id: i64 = number
+            .parse()
+            .map_err(|_| "expected a message ID, mtp:<id>, or tdlib:<id>".to_string())?;
+        if id <= 0 {
+            return Err("message ID must be positive".to_string());
+        }
+        match kind {
+            "tdlib" => Ok(Self(id)),
+            "auto" if id > i32::MAX as i64 || id % (1 << 20) == 0 => Ok(Self(id)),
+            "auto" | "mtp" if id <= i32::MAX as i64 => Ok(Self(id << 20)),
+            "mtp" => Err("MTP message ID exceeds the signed 32-bit range".to_string()),
+            _ => Err("expected a message ID, mtp:<id>, or tdlib:<id>".to_string()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TdlibDialogId(pub i64);
@@ -107,6 +143,25 @@ impl From<TdlibDialogId> for MtpPeerId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_message_ids_without_guessing_at_the_call_site() {
+        for input in ["3482", "mtp:3482", "3651141632", "tdlib:3651141632"] {
+            assert_eq!(input.parse::<TdlibMessageId>().unwrap().0, 3651141632);
+        }
+        assert_eq!("1048576".parse::<TdlibMessageId>().unwrap().0, 1048576);
+        assert_eq!("mtp:1048576".parse::<TdlibMessageId>().unwrap().0, 1 << 40);
+        assert_eq!("tdlib:123".parse::<TdlibMessageId>().unwrap().0, 123);
+        assert!(TdlibMessageId(123).server_id().is_none());
+        assert_eq!(TdlibMessageId(42 << 20).server_id(), Some(MtpMessageId(42)));
+        assert_eq!(
+            "3651141633".parse::<TdlibMessageId>().unwrap().0,
+            3651141633
+        );
+        for input in ["0", "-1", "mtp:2147483648", "raw:42", "9223372036854775808"] {
+            assert!(input.parse::<TdlibMessageId>().is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn message_id_conversion() {

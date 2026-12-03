@@ -16,7 +16,52 @@ tdctl [OPTIONS] <COMMAND>
 
 If `--socket` is not specified and `TDCTL_SOCKET` is not set, the default path is `$XDG_RUNTIME_DIR/tdesktop.sock` or `/tmp/tdesktop-<uid>/tdesktop.sock`.
 
+### Message IDs
+
+`get-message`, `get-history --from`, `download`, `reaction`, and
+`send-message --reply-to` accept the same message ID forms:
+
+- `3482` or `mtp:3482` — the compact ID shown in human output.
+- `3651141632` or `tdlib:3651141632` — the raw TDLib ID from JSON.
+
+Bare positive numbers divisible by 2^20, or larger than the signed 32-bit MTP
+range, are interpreted as TDLib IDs. Other bare numbers are compact MTP IDs.
+Use `mtp:` for an ambiguous compact ID such as `mtp:1048576`, or `tdlib:` to
+explicitly identify a local/temporary TDLib ID. IDs are never retried in a
+different ID space. Only `get-history --from` accepts `0` (latest).
+
+JSON from `get-message`, `get-history`, and `listen` keeps the original TDLib
+`id` and other fields, and adds `tdlib_id` and `mtp_id`. Message reply metadata
+also includes `tdlib_message_id` and `mtp_message_id` alongside its original
+`message_id`. Compact ID fields are `null` for local/temporary IDs without a
+server ID. The `raw` commands continue to output unmodified API responses.
+
 ### Commands
+
+#### `get-message`
+
+Fetch one exact message without scanning history or guessing dates.
+
+```
+tdctl get-message [OPTIONS] <CHAT> <MESSAGE_ID>
+tdctl get-message @user 3482 --no-mark-read
+tdctl get-message @user 4239 --with-reply --json --no-mark-read
+```
+
+`<CHAT>` is a numeric chat ID or `@username`.
+
+- `--with-reply` — Include the message being replied to, including cross-chat
+  replies, text, and media metadata. Fetches one level; does not download media.
+- `--json` — Output the message object with explicit message ID fields. With
+  `--with-reply`, `replied_to_message` contains the referenced message or `null`,
+  and `reply_error` contains the TDLib error if that message is unavailable.
+  A missing reply does not hide the original message; a missing requested
+  message makes the command fail.
+- `--mark-read` / `--no-mark-read` — Mark returned messages as read, or not.
+  Overrides the config (see [Configuration](#configuration)).
+
+Human output displays the message followed by its reply context. Audio labels
+include both performer and title; JSON preserves the full media metadata.
 
 #### `get-history`
 
@@ -28,15 +73,21 @@ tdctl get-history [OPTIONS] <CHAT>
 
 `<CHAT>` is a numeric chat ID or `@username`.
 
-- `--from <ID>` — Start from this message ID (0 = latest)
-- `--limit <N>` — Maximum messages to fetch (0 = unlimited)
+- `--from <ID>` — History cursor, accepting compact or raw message IDs (0 = latest).
+  Use `get-message` when you need the exact referenced message.
+- `--limit <N>` — Maximum matching messages to return (0 = unlimited)
 - `--after <DATE>` / `--since <DATE>` — Show messages after this date
 - `--before <DATE>` / `--until <DATE>` — Show messages before this date
-- `--json` — Output raw JSON (one message per line)
+- `--json` — Output JSON with explicit message ID fields (one message per line)
 - `--mark-read` / `--no-mark-read` — Mark the fetched messages as read on the
   server, or not. Overrides the config (see [Configuration](#configuration)).
 
 Date arguments accept natural language (e.g. `"2025-01-01"`, `"last monday"`).
+Bounds are inclusive and use the local time zone: a date-only `--after` starts
+at midnight, and a date-only `--before` ends at 23:59:59. Both bounds apply even
+with `--from`. Only matching messages are returned and their IDs passed to
+mark-read requests.
+An empty range returns no messages; reversed bounds are rejected.
 
 #### `listen`
 
@@ -110,7 +161,7 @@ tdctl send-message [OPTIONS] <CHAT> [TEXT]
 - `--document <PATH>` — Document file to attach (can be repeated)
 - `--audio <PATH>` — Audio file to attach (can be repeated)
 - `--file <PATH>` — Generic file, sent as document (can be repeated)
-- `--reply-to <ID>` — MTP message ID to reply to
+- `--reply-to <ID>` — Compact or raw message ID to reply to (`mtp:` / `tdlib:` accepted)
 
 If no text argument is given and no files are specified, text is read from stdin. Multiple files are sent as an album; text becomes the caption on the first item.
 
@@ -208,7 +259,7 @@ fine; a malformed one warns and falls back to defaults.
 
 ### Marking messages as read
 
-The commands that read message content — `get-history`, `listen`, and
+The commands that read message content — `get-message`, `get-history`, `listen`, and
 `download` — can mark those messages as read on the server (TDLib
 `viewMessages` with `force_read`). Whether they do is resolved by precedence,
 highest first:
@@ -226,6 +277,9 @@ mark_read = true
 
 # Optional per-command overrides of the global default.
 [get-history]
+mark_read = false
+
+[get-message]
 mark_read = false
 
 [listen]

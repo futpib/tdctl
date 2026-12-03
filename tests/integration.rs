@@ -540,11 +540,11 @@ async fn start_slow_export_server() -> MockServer {
                     let cancel_check =
                         tokio::time::timeout(Duration::from_millis(1), reader.read_line(&mut line))
                             .await;
-                    if let Ok(Ok(n)) = cancel_check {
-                        if n > 0 {
-                            cancelled_by_client = true;
-                            break;
-                        }
+                    if let Ok(Ok(n)) = cancel_check
+                        && n > 0
+                    {
+                        cancelled_by_client = true;
+                        break;
                     }
 
                     let update = serde_json::json!({
@@ -1033,7 +1033,7 @@ async fn test_get_history_json() {
 
     assert_eq!(messages.len(), 5);
     assert_eq!(messages[0]["id"], 5 * 1048576);
-    assert_eq!(messages[4]["id"], 1 * 1048576);
+    assert_eq!(messages[4]["id"], 1048576);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1145,13 +1145,7 @@ async fn test_get_history_pagination() {
     let ids: Vec<i64> = messages.iter().map(|m| m["id"].as_i64().unwrap()).collect();
     assert_eq!(
         ids,
-        vec![
-            5 * 1048576,
-            4 * 1048576,
-            3 * 1048576,
-            2 * 1048576,
-            1 * 1048576
-        ]
+        vec![5 * 1048576, 4 * 1048576, 3 * 1048576, 2 * 1048576, 1048576]
     );
 }
 

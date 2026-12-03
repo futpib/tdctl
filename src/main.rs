@@ -61,15 +61,41 @@ enum Command {
         command: MtpCommand,
     },
 
+    /// Fetch an exact message, optionally including the message it replies to
+    GetMessage {
+        /// Chat ID or @username
+        #[arg(allow_hyphen_values = true)]
+        chat: String,
+
+        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
+        message_id: TdlibMessageId,
+
+        /// Include the replied-to message and its media metadata (one level)
+        #[arg(long)]
+        with_reply: bool,
+
+        /// Output JSON with explicit mtp_id and tdlib_id fields
+        #[arg(long)]
+        json: bool,
+
+        /// Mark returned messages as read (overrides config)
+        #[arg(long = "mark-read", overrides_with = "no_mark_read")]
+        mark_read: bool,
+
+        /// Do not mark returned messages as read (overrides config)
+        #[arg(long = "no-mark-read", overrides_with = "mark_read")]
+        no_mark_read: bool,
+    },
+
     /// Browse chat message history
     GetHistory {
         /// Chat ID or @username
         #[arg(allow_hyphen_values = true)]
         chat: String,
 
-        /// Start from this message ID (0 = latest)
-        #[arg(long, default_value_t = 0)]
-        from: i64,
+        /// Start from a compact or raw message ID (0 = latest); mtp:/tdlib: accepted
+        #[arg(long, default_value = "0", value_parser = parse_history_from)]
+        from: TdlibMessageId,
 
         /// Maximum messages to fetch (0 = unlimited)
         #[arg(long, default_value_t = 0)]
@@ -83,7 +109,7 @@ enum Command {
         #[arg(long, alias = "until")]
         before: Option<String>,
 
-        /// Output raw JSON (one message per line)
+        /// Output JSON with explicit mtp_id and tdlib_id fields (one message per line)
         #[arg(long)]
         json: bool,
 
@@ -125,9 +151,9 @@ enum Command {
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<PathBuf>,
 
-        /// MTP message ID to reply to
+        /// Compact or raw message ID to reply to; mtp:/tdlib: accepted
         #[arg(long)]
-        reply_to: Option<i64>,
+        reply_to: Option<TdlibMessageId>,
 
         /// Return as soon as the message is queued, without waiting for the
         /// server to confirm it actually sent. Restores the old fire-and-return
@@ -198,8 +224,8 @@ enum Command {
         #[arg(allow_hyphen_values = true)]
         chat: String,
 
-        /// Message ID from get-history, or a raw TDLib ID from JSON output
-        message_id: i64,
+        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
+        message_id: TdlibMessageId,
 
         /// Output path: a file, a directory, or "-" for stdout.
         /// Defaults to printing the downloaded file's cache path.
@@ -289,8 +315,8 @@ enum ReactionCommand {
         #[arg(allow_hyphen_values = true)]
         chat: String,
 
-        /// Message ID from get-history, or a raw TDLib ID from JSON output
-        message_id: i64,
+        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
+        message_id: TdlibMessageId,
 
         /// Emoji reaction to add
         #[arg(
@@ -323,8 +349,8 @@ enum ReactionCommand {
         #[arg(allow_hyphen_values = true)]
         chat: String,
 
-        /// Message ID from get-history, or a raw TDLib ID from JSON output
-        message_id: i64,
+        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
+        message_id: TdlibMessageId,
 
         /// Emoji reaction to remove
         #[arg(
@@ -362,6 +388,8 @@ struct Config {
     mark_read: Option<bool>,
     #[serde(rename = "get-history")]
     get_history: CommandConfig,
+    #[serde(rename = "get-message")]
+    get_message: CommandConfig,
     listen: CommandConfig,
     download: CommandConfig,
 }
@@ -963,18 +991,12 @@ async fn download_file(
     .into())
 }
 
-fn raw_tdlib_message_id(message_id: i64) -> Option<TdlibMessageId> {
-    const TDLIB_MESSAGE_ID_ALIGNMENT: i64 = 1 << 20;
-    (message_id > 0 && message_id % TDLIB_MESSAGE_ID_ALIGNMENT == 0)
-        .then_some(TdlibMessageId(message_id))
-}
-
-/// Interpret the compact IDs printed by tdctl while preserving raw TDLib IDs
-/// copied from JSON output. Reaction commands mutate state, so they must choose
-/// the intended ID before sending instead of probing a second candidate.
-fn reaction_message_id(message_id: i64) -> TdlibMessageId {
-    raw_tdlib_message_id(message_id)
-        .unwrap_or_else(|| TdlibMessageId::from(MtpMessageId(message_id)))
+fn parse_history_from(input: &str) -> Result<TdlibMessageId, String> {
+    if input == "0" {
+        Ok(TdlibMessageId(0))
+    } else {
+        input.parse()
+    }
 }
 
 fn reaction_type(
@@ -1007,33 +1029,43 @@ fn is_not_found(payload: &serde_json::Value) -> bool {
             || payload.get("message").and_then(|v| v.as_str()) == Some("Not Found"))
 }
 
-async fn get_download_message(
+async fn get_message(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut BufWriter<tokio::net::unix::OwnedWriteHalf>,
     account: Option<u32>,
     chat_id: i64,
-    message_id: i64,
-) -> Result<(serde_json::Value, TdlibMessageId), Box<dyn std::error::Error>> {
-    let mtp_id: TdlibMessageId = MtpMessageId(message_id).into();
-    let request = |id: TdlibMessageId| {
-        serde_json::json!({
-            "@type": "getMessage",
-            "chat_id": chat_id,
-            "message_id": id.0,
-        })
-    };
-    let response = send_tdlib_request_with_retry(reader, writer, account, request(mtp_id)).await?;
-
-    if is_not_found(&response)
-        && let Some(raw_id) = raw_tdlib_message_id(message_id)
-        && raw_id != mtp_id
-    {
-        let raw_response =
-            send_tdlib_request_with_retry(reader, writer, account, request(raw_id)).await?;
-        return Ok((raw_response, raw_id));
+    message_id: TdlibMessageId,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let request = serde_json::json!({
+        "@type": "getMessage",
+        "chat_id": chat_id,
+        "message_id": message_id.0,
+    });
+    let response = send_tdlib_request_with_retry(reader, writer, account, request).await?;
+    if is_error_payload(&response) {
+        let error = response["message"].as_str().unwrap_or("unknown error");
+        return Err(format!("Failed to fetch message {message_id}: {error}").into());
     }
+    if response["@type"] != "message" || response["id"] != message_id.0 {
+        return Err(format!("Unexpected response fetching message {message_id}").into());
+    }
+    Ok(response)
+}
 
-    Ok((response, mtp_id))
+/// Keep TDLib fields intact for existing consumers while naming both ID spaces.
+fn message_json(mut message: serde_json::Value) -> serde_json::Value {
+    if let Some(id) = message["id"].as_i64() {
+        message["tdlib_id"] = id.into();
+        message["mtp_id"] = serde_json::json!(TdlibMessageId(id).server_id().map(|id| id.0));
+    }
+    if message["reply_to"]["@type"] == "messageReplyToMessage"
+        && let Some(id) = message["reply_to"]["message_id"].as_i64()
+    {
+        message["reply_to"]["tdlib_message_id"] = id.into();
+        message["reply_to"]["mtp_message_id"] =
+            serde_json::json!(TdlibMessageId(id).server_id().map(|id| id.0));
+    }
+    message
 }
 
 async fn resolve_chat(
@@ -1902,13 +1934,16 @@ fn format_message_content(
             }
         }
         "messageAudio" => {
-            let title = content
-                .get("audio")
-                .and_then(|v| v.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let tag = if !title.is_empty() {
-                color_tag(&format!("[Audio {id}: {}]", title))
+            let audio = &content["audio"];
+            let title = audio["title"].as_str().unwrap_or("");
+            let performer = audio["performer"].as_str().unwrap_or("");
+            let description = [performer, title]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" — ");
+            let tag = if !description.is_empty() {
+                color_tag(&format!("[Audio {id}: {description}]"))
             } else {
                 color_tag(&format!("[Audio {id}]"))
             };
@@ -2336,9 +2371,8 @@ async fn cmd_listen(
         }
 
         if json {
-            // Raw mode passes the untouched message object through; reply, album
-            // and all other metadata are already present, so no coalescing.
-            let s = serde_json::to_string(msg)?;
+            // Preserve each message and its metadata without album coalescing.
+            let s = serde_json::to_string(&message_json(msg.clone()))?;
             writeln!(out, "{s}")?;
             out.flush()?;
             matched += 1;
@@ -2413,7 +2447,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Mtp { command } => match command {
             MtpCommand::Raw { json } => (json.clone(), Envelope::Mtp),
         },
-        Command::GetHistory { .. } => (None, Envelope::Tdlib),
+        Command::GetMessage { .. } | Command::GetHistory { .. } => (None, Envelope::Tdlib),
         Command::SendMessage { .. } => (None, Envelope::Tdlib),
         Command::Reaction { .. } => (None, Envelope::Tdlib),
         Command::SearchChats { .. } => (None, Envelope::Tdlib),
@@ -2838,11 +2872,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
-        let tdlib_message_id = reaction_message_id(message_id);
         let mut payload = serde_json::json!({
             "@type": payload_type,
             "chat_id": chat_id,
-            "message_id": tdlib_message_id.0,
+            "message_id": message_id.0,
             "reaction_type": reaction_type,
         });
         if let Some(is_big) = is_big {
@@ -2965,10 +2998,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let reply_to_value = reply_to.map(|id| {
-            let tdlib_id: TdlibMessageId = MtpMessageId(id).into();
             serde_json::json!({
                 "@type": "inputMessageReplyToMessage",
-                "message_id": tdlib_id.0,
+                "message_id": id.0,
             })
         });
 
@@ -3093,6 +3125,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if let Command::GetMessage {
+        chat,
+        message_id,
+        with_reply,
+        json,
+        mark_read,
+        no_mark_read,
+    } = cli.command
+    {
+        let mark_read = resolve_mark_read(
+            flag_tristate(mark_read, no_mark_read),
+            config.get_message.mark_read,
+            config.mark_read,
+        );
+        let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
+        let message = get_message(&mut reader, &mut writer, account, chat_id, message_id).await?;
+        let mut reply = None;
+        let mut reply_error = None;
+        if with_reply && message["reply_to"]["@type"] == "messageReplyToMessage" {
+            // TDLib resolves cross-chat replies and unavailable targets for us.
+            let request = serde_json::json!({
+                "@type": "getRepliedMessage",
+                "chat_id": chat_id,
+                "message_id": message_id.0,
+            });
+            let response =
+                send_tdlib_request_with_retry(&mut reader, &mut writer, account, request).await?;
+            if is_error_payload(&response) {
+                reply_error = Some(response);
+            } else if response["@type"] == "message" {
+                reply = Some(response);
+            } else {
+                return Err("Unexpected response fetching replied-to message".into());
+            }
+        }
+
+        let messages = std::iter::once(&message).chain(reply.iter());
+        if json {
+            let mut output = message_json(message.clone());
+            if with_reply {
+                output["replied_to_message"] = reply
+                    .as_ref()
+                    .map(|m| message_json(m.clone()))
+                    .unwrap_or(serde_json::Value::Null);
+                output["reply_error"] = reply_error.clone().unwrap_or(serde_json::Value::Null);
+            }
+            println!("{}", serde_json::to_string(&output)?);
+        } else {
+            let mut names = NameCache::default();
+            for (index, msg) in messages.clone().enumerate() {
+                let sender = names
+                    .resolve_sender(&mut reader, &mut writer, account, &msg["sender_id"])
+                    .await;
+                let origin = names
+                    .resolve_origin(
+                        &mut reader,
+                        &mut writer,
+                        account,
+                        &msg["forward_info"]["origin"],
+                    )
+                    .await;
+                if index != 0 {
+                    println!("\nReplied-to message (chat {}):", msg["chat_id"]);
+                }
+                println!(
+                    "{}",
+                    format_message_human(
+                        msg,
+                        sender.as_deref(),
+                        origin.as_deref(),
+                        std::io::stdout().is_terminal()
+                    )
+                );
+            }
+        }
+        if let Some(error) = reply_error {
+            eprintln!(
+                "Warning: replied-to message unavailable: {}",
+                error["message"]
+            );
+        }
+        if mark_read {
+            for msg in messages {
+                if let (Some(chat), Some(id)) = (msg["chat_id"].as_i64(), msg["id"].as_i64()) {
+                    mark_messages_read(&mut reader, &mut writer, account, chat, &[id]).await?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     if let Command::GetHistory {
         chat,
         from,
@@ -3118,6 +3241,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_deref()
             .map(|s| parse_date_arg(s, true))
             .transpose()?;
+        if let (Some(after), Some(before)) = (after_ts, before_ts)
+            && after > before
+        {
+            return Err("--after must not be later than --before".into());
+        }
 
         let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
 
@@ -3136,7 +3264,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Box::new(std::io::stdout().lock())
         };
 
-        let initial_from = if from == 0 {
+        let mut date_anchor = None;
+        let initial_from = if from.0 == 0 {
             if let Some(ts) = before_ts {
                 let payload = serde_json::json!({
                     "@type": "getChatMessageByDate",
@@ -3146,6 +3275,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let response =
                     send_tdlib_request_with_retry(&mut reader, &mut writer, account, payload)
                         .await?;
+                if is_not_found(&response) {
+                    return Ok(());
+                }
                 if is_error_payload(&response) {
                     let message = response
                         .get("message")
@@ -3153,18 +3285,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or("unknown error");
                     return Err(format!("Error finding message by date: {}", message).into());
                 }
-                response.get("id").and_then(|v| v.as_i64()).unwrap_or(0)
+                let id = response["id"]
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or("No message ID in date lookup response")?;
+                // Include the anchor even if history starts strictly before it.
+                date_anchor = Some(response);
+                id
             } else {
                 0
             }
         } else {
-            from
+            from.0
         };
 
         let messages = async gen {
             let mut from_message_id = initial_from;
             let mut remaining = limit;
             let mut name_cache = NameCache::default();
+            let mut last_seen_id = None;
 
             loop {
                 let batch_limit = if remaining > 0 {
@@ -3180,8 +3319,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "limit": batch_limit,
                     "only_local": false,
                 });
-                let response =
-                    send_tdlib_request_with_retry(&mut reader, &mut writer, account, payload).await;
+                let is_anchor = date_anchor.is_some();
+                let response = if let Some(anchor) = date_anchor.take() {
+                    Ok(serde_json::json!({"messages": [anchor]}))
+                } else {
+                    send_tdlib_request_with_retry(&mut reader, &mut writer, account, payload).await
+                };
                 let response = match response {
                     Ok(r) => r,
                     Err(e) => {
@@ -3208,13 +3351,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
 
-                from_message_id = batch
+                let next_from = batch
                     .last()
                     .and_then(|m| m.get("id"))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
 
                 for msg in batch {
+                    let id = msg["id"].as_i64().unwrap_or(0);
+                    if last_seen_id.is_some_and(|last| id >= last) {
+                        continue;
+                    }
+                    last_seen_id = Some(id);
+                    let msg_date = msg["date"].as_i64().unwrap_or(0);
+                    if after_ts.is_some_and(|after| msg_date < after) {
+                        return;
+                    }
+                    if before_ts.is_some_and(|before| msg_date > before) {
+                        continue;
+                    }
                     let sender_name = if let Some(sender_id) = msg.get("sender_id") {
                         name_cache
                             .resolve_sender(&mut reader, &mut writer, account, sender_id)
@@ -3235,13 +3390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None
                     };
 
-                    let msg_date = msg.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
                     yield (msg, sender_name, forward_origin_name);
-                    if let Some(after) = after_ts
-                        && msg_date < after
-                    {
-                        return;
-                    }
                     if remaining > 0 {
                         remaining -= 1;
                         if remaining == 0 {
@@ -3249,6 +3398,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                if next_from == 0 || (!is_anchor && next_from == from_message_id) {
+                    break;
+                }
+                from_message_id = next_from;
             }
         };
 
@@ -3283,7 +3436,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 seen_ids.push(id);
             }
             if json {
-                if writeln!(output, "{}", serde_json::to_string(&msg)?).is_err() {
+                if writeln!(output, "{}", serde_json::to_string(&message_json(msg))?).is_err() {
                     break;
                 }
             } else {
@@ -3366,15 +3519,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
-        let (message, tdlib_message_id) =
-            get_download_message(&mut reader, &mut writer, account, chat_id, message_id).await?;
-        if is_error_payload(&message) {
-            let msg = message
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(format!("Failed to fetch message {message_id}: {msg}").into());
-        }
+        let tdlib_message_id = message_id;
+        let message = get_message(&mut reader, &mut writer, account, chat_id, message_id).await?;
 
         let (file_id, suggested_name) = extract_downloadable_file(message.get("content"))
             .ok_or_else(|| {
