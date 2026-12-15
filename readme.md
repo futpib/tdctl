@@ -16,19 +16,49 @@ tdctl [OPTIONS] <COMMAND>
 
 If `--socket` is not specified and `TDCTL_SOCKET` is not set, the default path is `$XDG_RUNTIME_DIR/tdesktop.sock` or `/tmp/tdesktop-<uid>/tdesktop.sock`.
 
+### Chats, messages, and stories
+
+Use the same target formats across commands.
+
+- **Chat** — a signed chat ID such as `-1001234567890`, a username such as
+  `@example`, or a chat link such as `https://t.me/example`. Keep the sign
+  and the `-100` prefix when copying a channel ID. `tdlib:-1001234567890`
+  and the quoted form `'#-1001234567890'` also work.
+- **Message** — a chat followed by a message ID, or a single public or
+  private message link such as `t.me/example/42` or `t.me/c/1234567890/42`.
+  A message link also works in the message ID position, including `--from`
+  on history and `--reply-to` on sends. If you specify a chat too, it must
+  match the link.
+- **Story** — use `download` with a story link such as `t.me/example/s/17`
+  or with a chat and `story:17`. For a story shared in a message, use the
+  message ID or link as usual.
+
+A message link as the first argument sets the history cursor in `get-history`
+and the reply target in `send-message`. Supply the target only once. In a
+shell, quote links with query parameters and IDs starting with `#`.
+TDLib resolves links using the selected account. Invite links are unsupported.
+
+These commands all fetch the same message.
+
+```
+tdctl get-message @example 42
+tdctl get-message https://t.me/example '#42'
+tdctl get-message https://t.me/example/42
+```
+
 ### Message IDs
 
 `get-message`, `get-history --from`, `download`, `reaction`, and
-`send-message --reply-to` accept the same message ID forms:
+`send-message --reply-to` accept the same message ID forms.
 
-- `3482` or `mtp:3482` — the compact ID shown in human output.
+- `3482`, `'#3482'`, or `mtp:3482` — the compact ID shown in human output.
 - `3651141632` or `tdlib:3651141632` — the raw TDLib ID from JSON.
 
 Bare positive numbers divisible by 2^20, or larger than the signed 32-bit MTP
 range, are interpreted as TDLib IDs. Other bare numbers are compact MTP IDs.
-Use `mtp:` for an ambiguous compact ID such as `mtp:1048576`, or `tdlib:` to
-explicitly identify a local/temporary TDLib ID. IDs are never retried in a
-different ID space. Only `get-history --from` accepts `0` (latest).
+Human output includes `mtp:` for ambiguous compact IDs such as `mtp:1048576`
+and `tdlib:` for local or temporary IDs. IDs are never retried in a different
+ID space. Only `get-history --from` accepts `0` (latest).
 
 JSON from `get-message`, `get-history`, and `listen` keeps the original TDLib
 `id` and other fields, and adds `tdlib_id` and `mtp_id`. Message reply metadata
@@ -44,11 +74,10 @@ Fetch one exact message without scanning history or guessing dates.
 
 ```
 tdctl get-message [OPTIONS] <CHAT> <MESSAGE_ID>
+tdctl get-message [OPTIONS] <MESSAGE_LINK>
 tdctl get-message @user 3482 --no-mark-read
 tdctl get-message @user 4239 --with-reply --json --no-mark-read
 ```
-
-`<CHAT>` is a numeric chat ID or `@username`.
 
 - `--with-reply` — Include the message being replied to, including cross-chat
   replies, text, and media metadata. Fetches one level; does not download media.
@@ -68,12 +97,11 @@ include both performer and title; JSON preserves the full media metadata.
 Browse chat message history.
 
 ```
-tdctl get-history [OPTIONS] <CHAT>
+tdctl get-history [OPTIONS] <CHAT_OR_MESSAGE_LINK>
+tdctl get-history t.me/example/42 --limit 10 --no-mark-read
 ```
 
-`<CHAT>` is a numeric chat ID or `@username`.
-
-- `--from <ID>` — History cursor, accepting compact or raw message IDs (0 = latest).
+- `--from <ID_OR_LINK>` — History cursor, accepting a message ID or link (0 = latest).
   Use `get-message` when you need the exact referenced message.
 - `--limit <N>` — Maximum matching messages to return (0 = unlimited)
 - `--after <DATE>` / `--since <DATE>` — Show messages after this date
@@ -100,8 +128,8 @@ re-fetching. Ideal for a DM monitor.
 tdctl listen [OPTIONS]
 ```
 
-- `--chat <ID>` — Only show messages in these chat IDs (repeatable; default: all)
-- `--from <ID>` — Only show messages from these sender user IDs (repeatable)
+- `--chat <CHAT>` — Filter chats by ID, username, or chat link (repeatable)
+- `--from <SENDER>` — Filter users or sending channels by ID, username, or chat link (repeatable)
 - `--include-outgoing` — Include your own outgoing messages (default: incoming only)
 - `--count <N>` — Exit after this many matching messages (0 = unlimited)
 - `--timeout <S>` — Exit after this many seconds (0 = run until killed)
@@ -112,6 +140,7 @@ tdctl listen [OPTIONS]
 ```
 tdctl listen --from 499210827 --json              # watch one sender, JSON out
 tdctl listen --chat -100123 --count 1 --timeout 30 # wait for one msg, then exit
+tdctl listen --chat https://t.me/example --from @sender --no-mark-read
 ```
 
 #### `download`
@@ -120,17 +149,14 @@ Download photos, videos, documents, audio, animations, voice/video notes,
 stickers, and shared stories. You can also download a story directly by link.
 
 ```
-tdctl download [OPTIONS] <CHAT> <MESSAGE_ID>
-tdctl download [OPTIONS] <STORY_LINK>
+tdctl download [OPTIONS] <CHAT> <MESSAGE_ID|story:ID>
+tdctl download [OPTIONS] <MESSAGE_LINK|STORY_LINK>
 ```
 
-`<CHAT>` is a numeric chat ID or `@username`. `<MESSAGE_ID>` is the compact message
-ID printed by `get-history`; raw TDLib message IDs emitted by JSON output are also
-accepted.
-
 For a shared story (`messageStory`), use the chat and message ID where you
-received it. For a public story link, pass the URL on its own. Both forms
-fetch the video or the largest photo available to the selected account.
+received it. For a direct story download, use its link or the poster and
+story ID. Both forms fetch the video or the largest photo available to the
+selected account.
 If Telegram cannot return the story, the command exits without writing a file.
 Read flags apply only to the message that shared the story. The command
 never calls `openStory`.
@@ -154,7 +180,9 @@ tdctl download @user 185 -o ~/Downloads/   # keep the original file name
 tdctl download @user 185 -o - > image.jpg  # stream bytes to a file
 tdctl download @user 185                    # just print the cache path
 tdctl download @user 186 --no-mark-read -o ./story.mp4
+tdctl download https://t.me/example/42 -o ~/Downloads/
 tdctl download https://t.me/example/s/17 -o ~/Downloads/
+tdctl download @example story:17 -o ~/Downloads/
 ```
 
 #### `send-message`
@@ -162,24 +190,23 @@ tdctl download https://t.me/example/s/17 -o ~/Downloads/
 Send a message to a chat.
 
 ```
-tdctl send-message [OPTIONS] <CHAT> [TEXT]
+tdctl send-message [OPTIONS] <CHAT_OR_MESSAGE_LINK> [TEXT]
 ```
-
-`<CHAT>` is a numeric chat ID or `@username`.
 
 - `--photo <PATH>` — Photo file to attach (can be repeated)
 - `--video <PATH>` — Video file to attach (can be repeated)
 - `--document <PATH>` — Document file to attach (can be repeated)
 - `--audio <PATH>` — Audio file to attach (can be repeated)
 - `--file <PATH>` — Generic file, sent as document (can be repeated)
-- `--reply-to <ID>` — Compact or raw message ID to reply to (`mtp:` / `tdlib:` accepted)
+- `--reply-to <ID_OR_LINK>` — Reply to a message by ID or link in the destination chat
 
 If no text argument is given and no files are specified, text is read from stdin. Multiple files are sent as an album; text becomes the caption on the first item.
 
-Prints the MTP message ID(s) of sent messages on success.
+Prints the sent message IDs in reusable CLI form on success.
 
 ```
 tdctl send-message @user "Hello"
+tdctl send-message https://t.me/example/42 "Reply to this message"
 echo "Hello" | tdctl send-message @user
 tdctl send-message @user "Caption" --photo ./img.jpg
 tdctl send-message @user --photo a.jpg --photo b.jpg --video c.mp4
@@ -194,11 +221,9 @@ Add or remove a reaction on a message.
 ```
 tdctl reaction add [OPTIONS] <CHAT> <MESSAGE_ID> [EMOJI]
 tdctl reaction remove [OPTIONS] <CHAT> <MESSAGE_ID> [EMOJI]
+tdctl reaction add [OPTIONS] <MESSAGE_LINK> [EMOJI]
+tdctl reaction remove [OPTIONS] <MESSAGE_LINK> [EMOJI]
 ```
-
-`<CHAT>` is a numeric chat ID or `@username`. `<MESSAGE_ID>` is the compact
-message ID printed by `get-history`; raw TDLib message IDs from JSON output are
-also accepted.
 
 - `--custom-emoji-id <ID>` — Use a custom emoji reaction instead of `[EMOJI]`
 - `--big` — Play the big reaction animation when adding a reaction
@@ -207,13 +232,16 @@ also accepted.
 
 ```
 tdctl reaction add @user 185 '👍'
+tdctl reaction add https://t.me/example/42 '👍'
 tdctl reaction add @user 185 --custom-emoji-id 5368324170671202286
 tdctl reaction remove @user 185 '👍'
 ```
 
 #### `search-chats`
 
-Search for chats by name or username. Combines server-side and public search results.
+Search by name using server-side and public search results. A signed chat ID,
+`@username`, or chat link selects one exact chat. Each result starts with its
+reusable signed chat ID.
 
 ```
 tdctl search-chats [OPTIONS] <QUERY>
@@ -224,6 +252,8 @@ tdctl search-chats [OPTIONS] <QUERY>
 ```
 tdctl search-chats "linux"
 tdctl search-chats "durov" --limit 5
+tdctl search-chats t.me/example
+tdctl search-chats -1001234567890
 ```
 
 #### `list-accounts`

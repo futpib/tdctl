@@ -54,6 +54,14 @@ async fn server(messages: Vec<Value>, reply: Value) -> Server {
 }
 
 async fn server_with_responses(messages: Vec<Value>, responses: Value) -> Server {
+    server_with_updates(messages, responses, vec![]).await
+}
+
+async fn server_with_updates(
+    messages: Vec<Value>,
+    responses: Value,
+    mut updates: Vec<Value>,
+) -> Server {
     let dir = TempDir::new().unwrap();
     let socket = dir.path().join("tdctl.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -65,8 +73,17 @@ async fn server_with_responses(messages: Vec<Value>, responses: Value) -> Server
             let messages = messages.clone();
             let responses = responses.clone();
             let recorded = recorded.clone();
+            let initial = std::mem::take(&mut updates);
             tokio::spawn(async move {
                 let (rd, mut wr) = stream.into_split();
+                for message in initial {
+                    let update = json!({"type":"tdlib", "account":2, "payload":{
+                        "@type":"updateNewMessage", "message":message
+                    }});
+                    wr.write_all(format!("{update}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
                 let mut reader = BufReader::new(rd);
                 let mut line = String::new();
                 loop {
@@ -280,18 +297,18 @@ async fn unavailable_or_wrong_stories_never_download_or_mark_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn malformed_story_references_and_non_story_links_stop_before_lookup() {
+async fn malformed_story_references_and_unsupported_links_stop_before_lookup() {
     let mut message = shared_story();
     message["content"]["story_poster_chat_id"] = Value::Null;
     let server = server_with_responses(
         vec![message],
-        json!({"getInternalLinkType": {"@type": "internalLinkTypeMessage"}}),
+        json!({"getInternalLinkType": {"@type": "internalLinkTypeChatInvite"}}),
     )
     .await;
     let output = server.run(&["download", "777", "42"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("story poster chat ID"));
-    let output = server.run(&["download", "https://t.me/example/17"]);
+    let output = server.run(&["download", "https://t.me/+invite"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("story link"));
     assert!(server.requests("getStory").is_empty());
@@ -398,6 +415,7 @@ async fn message_ids_are_consistent_for_history_sends_and_reactions() {
     let server = server(vec![message(41, 1_796_083_200)], missing()).await;
     for (input, raw) in [
         ("42", 42_i64 << 20),
+        ("#42", 42_i64 << 20),
         ("44040192", 42_i64 << 20),
         ("mtp:1048576", 1_i64 << 40),
         ("tdlib:123", 123),
@@ -532,4 +550,303 @@ async fn empty_and_reversed_date_ranges_do_not_leak_history() {
     ]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--after must not be later"));
+}
+
+const POST: &str = "https://t.me/example/42";
+const PRIVATE_POST: &str = "t.me/c/1234567890/42";
+const CHANNEL: i64 = -1001234567890;
+const CANONICAL: &str = "tg://resolve?domain=example&post=42";
+
+fn link_responses(post: Value) -> Value {
+    json!({
+        "getInternalLinkType": {"@type": "internalLinkTypeMessage", "url": CANONICAL},
+        "getMessageLinkInfo": {"@type": "messageLinkInfo", "chat_id": CHANNEL, "message": post},
+        "searchPublicChat": {"@type": "chat", "id": CHANNEL}
+    })
+}
+
+fn channel_post() -> Value {
+    let mut post = message(42, 1_796_083_200);
+    post["chat_id"] = json!(CHANNEL);
+    post
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_message_reuses_tdlib_result_and_marks_only_the_resolved_message() {
+    let server = server_with_responses(vec![], link_responses(channel_post())).await;
+    let output = server.run(&["get-message", POST, "--json", "--mark-read"]);
+    let row = &rows(&output)[0];
+    assert_eq!(row["mtp_id"], 42);
+    assert_eq!(row["chat_id"], CHANNEL);
+    assert_eq!(server.requests("getInternalLinkType")[0]["link"], POST);
+    assert_eq!(server.requests("getMessageLinkInfo")[0]["url"], CANONICAL);
+    assert!(server.requests("getMessage").is_empty());
+    let viewed = server.requests("viewMessages");
+    assert_eq!(viewed[0]["chat_id"], CHANNEL);
+    assert_eq!(viewed[0]["message_ids"], json!([42_i64 << 20]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn links_and_ids_select_the_same_history_reply_and_reaction() {
+    let server = server_with_responses(vec![], link_responses(channel_post())).await;
+    for args in [
+        vec!["get-history", POST],
+        vec!["get-history", "@example", "--from", PRIVATE_POST],
+        vec!["get-history", "tdlib:-1001234567890", "--from", "#42"],
+        vec!["send-message", PRIVATE_POST, "reply", "--no-wait"],
+        vec![
+            "send-message",
+            "@example",
+            "reply",
+            "--reply-to",
+            POST,
+            "--no-wait",
+        ],
+        vec![
+            "send-message",
+            "#-1001234567890",
+            "reply",
+            "--reply-to",
+            "tdlib:44040192",
+            "--no-wait",
+        ],
+        vec!["reaction", "add", POST, "👍", "--big"],
+        vec!["reaction", "add", "@example", PRIVATE_POST, "👍", "--big"],
+        vec![
+            "reaction",
+            "remove",
+            PRIVATE_POST,
+            "--custom-emoji-id",
+            "123456789",
+        ],
+        vec![
+            "reaction",
+            "remove",
+            "-1001234567890",
+            "mtp:42",
+            "--custom-emoji-id",
+            "123456789",
+        ],
+    ] {
+        success(&server.run(&args));
+    }
+
+    for (method, path, expected) in [
+        ("getChatHistory", "/from_message_id", 3),
+        ("sendMessage", "/reply_to/message_id", 3),
+        ("addMessageReaction", "/message_id", 2),
+        ("removeMessageReaction", "/message_id", 2),
+    ] {
+        let requests = server.requests(method);
+        assert_eq!(requests.len(), expected);
+        for request in requests {
+            assert_eq!(request["chat_id"], CHANNEL);
+            assert_eq!(request.pointer(path), Some(&json!(42_i64 << 20)));
+        }
+    }
+    let added = &server.requests("addMessageReaction")[0];
+    assert_eq!(added["reaction_type"]["emoji"], "👍");
+    assert_eq!(added["is_big"], true);
+    assert_eq!(
+        server.requests("removeMessageReaction")[0]["reaction_type"]["custom_emoji_id"],
+        123456789
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_link_download_uses_the_correct_private_post() {
+    let cache = TempDir::new().unwrap();
+    let file = cache.path().join("media");
+    std::fs::write(&file, b"photo").unwrap();
+    let mut post = channel_post();
+    post["content"] = json!({"@type": "messagePhoto", "photo": {"sizes": [
+        {"width": 640, "height": 480, "photo": {"id": 73}}
+    ]}});
+    let mut responses = link_responses(post);
+    let private_url = "tg://privatepost?channel=1234567890&post=42";
+    responses["getInternalLinkType"]["url"] = json!(private_url);
+    responses["downloadFile"] = json!({
+        "@type": "file", "id": 73, "size": 5,
+        "local": {"is_downloading_completed": true, "path": file}
+    });
+    let server = server_with_responses(vec![], responses).await;
+    let output = server.run(&["download", PRIVATE_POST, "--no-mark-read", "-o", "-"]);
+    success(&output);
+    assert_eq!(output.stdout, b"photo");
+    assert_eq!(server.requests("getMessageLinkInfo")[0]["url"], private_url);
+    assert_eq!(server.requests("downloadFile")[0]["file_id"], 73);
+    assert!(server.requests("viewMessages").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn story_id_and_link_download_the_same_unshifted_story() {
+    let (server, _cache) = story_server(json!({
+        "@type": "storyContentVideo", "video": {"video": {"id": 52}}
+    }))
+    .await;
+    for args in [
+        vec!["download", "-1001234567890", "story:17"],
+        vec!["download", "@example", "story:17"],
+        vec!["download", "t.me/example/s/17"],
+    ] {
+        success(&server.run(&args));
+    }
+    for request in server.requests("getStory") {
+        assert_eq!(request["story_id"], 17);
+        assert_eq!(request["story_poster_chat_id"], CHANNEL);
+    }
+    assert_eq!(server.requests("downloadFile").len(), 3);
+    assert!(server.requests("getMessage").is_empty());
+    assert!(server.requests("viewMessages").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_links_and_printed_chat_ids_round_trip() {
+    let chat = json!({"@type": "chat", "id": CHANNEL, "title": "Example"});
+    let responses = json!({
+        "getInternalLinkType": {"@type": "internalLinkTypePublicChat", "chat_username": "example"},
+        "searchPublicChat": chat, "getChat": chat,
+        "searchChatsOnServer": {"@type":"chats", "chat_ids": [CHANNEL]}
+    });
+    let server = server_with_responses(vec![channel_post()], responses).await;
+    for arg in [
+        "Example",
+        "t.me/example",
+        "@example",
+        "-1001234567890",
+        "tdlib:-1001234567890",
+    ] {
+        let output = server.run(&["search-chats", arg]);
+        success(&output);
+        let text = String::from_utf8(output.stdout).unwrap();
+        let id = text.split_whitespace().next().unwrap();
+        assert_eq!(id, "#-1001234567890");
+        success(&server.run(&["get-message", id, "#42", "--json", "--no-mark-read"]));
+    }
+    assert_eq!(server.requests("searchChatsOnServer").len(), 1);
+    for args in [
+        vec![
+            "get-message",
+            "https://t.me/example",
+            "42",
+            "--json",
+            "--no-mark-read",
+        ],
+        vec!["send-message", "t.me/example", "text", "--no-wait"],
+        vec!["reaction", "remove", "t.me/example", "42", "👍"],
+    ] {
+        success(&server.run(&args));
+    }
+    for method in ["getMessage", "sendMessage", "removeMessageReaction"] {
+        for request in server.requests(method) {
+            assert_eq!(request["chat_id"], CHANNEL);
+            assert!(request.get("reply_to").is_none());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_or_incomplete_targets_do_not_send_react_or_mark_read() {
+    let server = server_with_responses(vec![], link_responses(channel_post())).await;
+    for args in [
+        vec![
+            "send-message",
+            "777",
+            "text",
+            "--reply-to",
+            POST,
+            "--no-wait",
+        ],
+        vec![
+            "send-message",
+            POST,
+            "text",
+            "--reply-to",
+            "42",
+            "--no-wait",
+        ],
+        vec!["reaction", "add", "777", POST, "👍"],
+        vec!["reaction", "remove", POST, "42", "👍"],
+        vec!["reaction", "add", POST, "42"],
+        vec!["get-message", POST, "42"],
+        vec!["get-history", "777", "--from", POST],
+        vec!["get-history", POST, "--from", "0"],
+        vec!["download", "777", POST],
+        vec!["download", "777", "story:0"],
+        vec!["send-message", "0", "text", "--no-wait"],
+        vec![
+            "send-message",
+            "777",
+            "text",
+            "--reply-to",
+            "story:42",
+            "--no-wait",
+        ],
+    ] {
+        let output = server.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    for method in [
+        "sendMessage",
+        "addMessageReaction",
+        "removeMessageReaction",
+        "getChatHistory",
+        "getMessage",
+        "downloadFile",
+        "getStory",
+        "viewMessages",
+    ] {
+        assert!(server.requests(method).is_empty(), "{method}");
+    }
+
+    let chat_link = json!({"@type": "internalLinkTypePublicChat", "chat_username": "example"});
+    for responses in [
+        link_responses(Value::Null),
+        link_responses(message(42, 0)),
+        json!({"getInternalLinkType": chat_link, "searchPublicChat": {"@type":"chat","id":CHANNEL}}),
+    ] {
+        let server = server_with_responses(vec![], responses).await;
+        let output = server.run(&["send-message", "t.me/example/0", "text", "--no-wait"]);
+        assert!(!output.status.success());
+        assert!(server.requests("sendMessage").is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listen_keeps_updates_during_lookups_and_matches_chat_senders() {
+    let mut matching = channel_post();
+    matching["sender_id"] = json!({"@type": "messageSenderChat", "chat_id": CHANNEL});
+    let mut wrong_chat = matching.clone();
+    wrong_chat["chat_id"] = json!(777);
+    wrong_chat["id"] = json!(1 << 20);
+    let mut wrong_sender = matching.clone();
+    wrong_sender["sender_id"] = json!({"@type": "messageSenderUser", "user_id": 777});
+    wrong_sender["id"] = json!(2 << 20);
+    let server = server_with_updates(vec![], json!({
+        "getInternalLinkType": {"@type":"internalLinkTypePublicChat", "chat_username":"example"},
+        "searchPublicChat": {"@type":"chat", "id": CHANNEL}
+    }), vec![wrong_chat, wrong_sender, matching]).await;
+    let output = server.run(&[
+        "--account",
+        "2",
+        "listen",
+        "--chat",
+        "t.me/example",
+        "--chat",
+        "123",
+        "--from",
+        "@example",
+        "--from",
+        "tdlib:456",
+        "--no-mark-read",
+        "--json",
+        "--count",
+        "1",
+        "--timeout",
+        "2",
+    ]);
+    assert_eq!(rows(&output)[0]["mtp_id"], 42);
+    assert_eq!(server.requests("searchPublicChat").len(), 2);
+    assert!(server.requests("viewMessages").is_empty());
 }

@@ -1,13 +1,15 @@
 #![feature(async_iterator, gen_blocks)]
 
 mod ids;
+mod targets;
 
-use ids::{MtpMessageId, MtpPeerId, TdlibDialogId, TdlibMessageId};
+use ids::TdlibMessageId;
 use std::async_iter::AsyncIterator;
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use targets::{Resolver, Target};
 
 use chrono::{Local, NaiveTime, TimeZone};
 use clap::{Parser, Subcommand};
@@ -17,7 +19,10 @@ use tokio::net::UnixStream;
 static EXTRA_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Parser)]
-#[command(about = "CLI client for tdesktop Unix socket API")]
+#[command(
+    about = "CLI client for tdesktop Unix socket API",
+    after_help = "Chat targets accept a signed ID, @username, or t.me/name.\nMessage targets accept a chat and ID or a link like t.me/name/42.\nUse a message link to reply with send-message or set the get-history cursor.\nDownload stories with t.me/name/s/17 or @name story:17."
+)]
 struct Cli {
     /// Path to the tdesktop Unix socket
     #[arg(long, global = true, env = "TDCTL_SOCKET")]
@@ -62,13 +67,16 @@ enum Command {
     },
 
     /// Fetch an exact message, optionally including the message it replies to
+    #[command(
+        override_usage = "tdctl get-message [OPTIONS] <CHAT> <MESSAGE_ID>\n       tdctl get-message [OPTIONS] <MESSAGE_LINK>"
+    )]
     GetMessage {
-        /// Chat ID or @username
-        #[arg(allow_hyphen_values = true)]
+        /// Chat ID, @username, chat link, or message link
+        #[arg(allow_negative_numbers = true, value_name = "CHAT_OR_LINK")]
         chat: String,
 
-        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
-        message_id: TdlibMessageId,
+        /// Message ID (compact, raw, mtp:, tdlib:) or link. Omit for a message link
+        message_id: Option<String>,
 
         /// Include the replied-to message and its media metadata (one level)
         #[arg(long)]
@@ -89,13 +97,13 @@ enum Command {
 
     /// Browse chat message history
     GetHistory {
-        /// Chat ID or @username
-        #[arg(allow_hyphen_values = true)]
+        /// Chat ID, @username, chat link, or message link
+        #[arg(allow_negative_numbers = true, value_name = "CHAT_OR_LINK")]
         chat: String,
 
-        /// Start from a compact or raw message ID (0 = latest); mtp:/tdlib: accepted
-        #[arg(long, default_value = "0", value_parser = parse_history_from)]
-        from: TdlibMessageId,
+        /// Message ID (compact, raw, mtp:, tdlib:) or link. A positional message link sets this cursor. 0 = latest
+        #[arg(long, value_name = "ID_OR_LINK")]
+        from: Option<String>,
 
         /// Maximum messages to fetch (0 = unlimited)
         #[arg(long, default_value_t = 0)]
@@ -122,10 +130,10 @@ enum Command {
         no_mark_read: bool,
     },
 
-    /// Send a message to a chat
+    /// Send to a chat or reply to a linked message
     SendMessage {
-        /// Chat ID or @username
-        #[arg(allow_hyphen_values = true)]
+        /// Chat ID, @username, chat link, or message link
+        #[arg(allow_negative_numbers = true, value_name = "CHAT_OR_LINK")]
         chat: String,
 
         /// Message text (reads from stdin if omitted and no files given)
@@ -151,9 +159,9 @@ enum Command {
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<PathBuf>,
 
-        /// Compact or raw message ID to reply to; mtp:/tdlib: accepted
-        #[arg(long)]
-        reply_to: Option<TdlibMessageId>,
+        /// Message ID (compact, raw, mtp:, tdlib:) or link. A positional message link also selects a reply
+        #[arg(long, value_name = "ID_OR_LINK")]
+        reply_to: Option<String>,
 
         /// Return as soon as the message is queued, without waiting for the
         /// server to confirm it actually sent. Restores the old fire-and-return
@@ -175,9 +183,10 @@ enum Command {
         command: ReactionCommand,
     },
 
-    /// Search for chats by name or username
+    /// Search by name or look up a chat by ID, username, or link
     SearchChats {
-        /// Search query
+        /// Name to search for, or an exact chat ID, @username, or chat link
+        #[arg(allow_negative_numbers = true)]
         query: String,
 
         /// Maximum results to show (default 20)
@@ -218,7 +227,7 @@ enum Command {
         till_date: Option<i64>,
     },
 
-    /// Download media from a message (including a shared story) or a story link
+    /// Download media from a message or story by ID or link
     Download(DownloadArgs),
 
     /// Stream new incoming messages in real time (TDLib updateNewMessage).
@@ -226,13 +235,13 @@ enum Command {
     /// this consumes that stream and prints messages matching the filters as
     /// they arrive -- no polling, no re-fetching. Ideal for a DM monitor.
     Listen {
-        /// Only show messages in these chat IDs (repeatable; default: all chats)
-        #[arg(long = "chat", value_name = "ID", allow_hyphen_values = true)]
-        chats: Vec<i64>,
+        /// Filter chats by ID, @username, or chat link (repeatable)
+        #[arg(long = "chat", value_name = "CHAT", allow_negative_numbers = true)]
+        chats: Vec<String>,
 
-        /// Only show messages from these sender user IDs (repeatable; default: all)
-        #[arg(long = "from", value_name = "ID")]
-        from: Vec<i64>,
+        /// Filter senders by ID, @username, or chat link (repeatable)
+        #[arg(long, value_name = "SENDER", allow_negative_numbers = true)]
+        from: Vec<String>,
 
         /// Include your own outgoing messages (default: incoming only)
         #[arg(long)]
@@ -262,15 +271,15 @@ enum Command {
 
 #[derive(clap::Args)]
 #[command(
-    override_usage = "tdctl download [OPTIONS] <CHAT> <MESSAGE_ID>\n       tdctl download [OPTIONS] <STORY_LINK>"
+    override_usage = "tdctl download [OPTIONS] <CHAT> <MESSAGE_ID|story:ID>\n       tdctl download [OPTIONS] <MESSAGE_LINK|STORY_LINK>"
 )]
 struct DownloadArgs {
-    /// Chat ID or @username, or a t.me/<username>/s/<id> story link on its own
-    #[arg(allow_hyphen_values = true)]
+    /// Chat ID, @username, chat link, message link, or story link
+    #[arg(allow_negative_numbers = true)]
     chat_or_link: String,
 
-    /// Compact or raw message ID (mtp:<id> or tdlib:<id> accepted). Omit for a story link
-    message_id: Option<TdlibMessageId>,
+    /// Message ID (compact, raw, mtp:, tdlib:), story:ID, or link. Omit for a direct link
+    item: Option<String>,
 
     /// Output path: a file, a directory, or "-" for stdout.
     /// Defaults to printing the downloaded file's cache path.
@@ -316,29 +325,12 @@ enum MtpCommand {
 #[derive(Subcommand)]
 enum ReactionCommand {
     /// Add a reaction to a message
+    #[command(
+        override_usage = "tdctl reaction add [OPTIONS] <CHAT> <MESSAGE_ID> [EMOJI]\n       tdctl reaction add [OPTIONS] <MESSAGE_LINK> [EMOJI]"
+    )]
     Add {
-        /// Chat ID or @username
-        #[arg(allow_hyphen_values = true)]
-        chat: String,
-
-        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
-        message_id: TdlibMessageId,
-
-        /// Emoji reaction to add
-        #[arg(
-            value_name = "EMOJI",
-            required_unless_present = "custom_emoji_id",
-            conflicts_with = "custom_emoji_id"
-        )]
-        emoji: Option<String>,
-
-        /// Custom emoji identifier to use as the reaction
-        #[arg(
-            long,
-            value_name = "ID",
-            value_parser = clap::value_parser!(i64).range(1..)
-        )]
-        custom_emoji_id: Option<i64>,
+        #[command(flatten)]
+        reaction: ReactionArgs,
 
         /// Play the big reaction animation
         #[arg(long)]
@@ -350,30 +342,28 @@ enum ReactionCommand {
     },
 
     /// Remove a reaction from a message
-    Remove {
-        /// Chat ID or @username
-        #[arg(allow_hyphen_values = true)]
-        chat: String,
+    #[command(
+        override_usage = "tdctl reaction remove [OPTIONS] <CHAT> <MESSAGE_ID> [EMOJI]\n       tdctl reaction remove [OPTIONS] <MESSAGE_LINK> [EMOJI]"
+    )]
+    Remove(ReactionArgs),
+}
 
-        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
-        message_id: TdlibMessageId,
+#[derive(clap::Args)]
+struct ReactionArgs {
+    /// Chat ID, @username, chat link, or message link
+    #[arg(allow_negative_numbers = true)]
+    chat_or_link: String,
 
-        /// Emoji reaction to remove
-        #[arg(
-            value_name = "EMOJI",
-            required_unless_present = "custom_emoji_id",
-            conflicts_with = "custom_emoji_id"
-        )]
-        emoji: Option<String>,
+    /// Message ID (compact, raw, mtp:, tdlib:) or link. Omit for a direct message link
+    message_id: Option<String>,
 
-        /// Custom emoji identifier to use as the reaction
-        #[arg(
-            long,
-            value_name = "ID",
-            value_parser = clap::value_parser!(i64).range(1..)
-        )]
-        custom_emoji_id: Option<i64>,
-    },
+    /// Emoji to add or remove (required unless using --custom-emoji-id)
+    #[arg(conflicts_with = "custom_emoji_id")]
+    emoji: Option<String>,
+
+    /// Custom emoji identifier to use as the reaction
+    #[arg(long, value_name = "ID", value_parser = clap::value_parser!(i64).range(1..))]
+    custom_emoji_id: Option<i64>,
 }
 
 fn default_socket_path() -> PathBuf {
@@ -659,11 +649,11 @@ async fn send_tdlib_fire_and_forget(
 /// The terminal fate of a queued outgoing message.
 enum SendOutcome {
     /// The server confirmed the send and assigned a permanent id.
-    Succeeded { final_id: MtpMessageId },
+    Succeeded { final_id: TdlibMessageId },
     /// The server rejected the send (e.g. "Message caption is too long").
     Failed { error: String },
     /// No confirmation arrived before the timeout -- likely still uploading.
-    Pending { temp_id: MtpMessageId },
+    Pending { temp_id: TdlibMessageId },
 }
 
 /// After a `sendMessage`/`sendMessageAlbum` request returns its (pending)
@@ -729,7 +719,7 @@ async fn await_send_outcomes(
                     .and_then(|v| v.as_i64())
                     .unwrap_or(old_id);
                 resolved[idx] = Some(SendOutcome::Succeeded {
-                    final_id: TdlibMessageId(new_id).into(),
+                    final_id: TdlibMessageId(new_id),
                 });
                 remaining -= 1;
             }
@@ -752,7 +742,7 @@ async fn await_send_outcomes(
         .zip(resolved)
         .map(|(&t, outcome)| {
             outcome.unwrap_or(SendOutcome::Pending {
-                temp_id: TdlibMessageId(t).into(),
+                temp_id: TdlibMessageId(t),
             })
         })
         .collect())
@@ -997,14 +987,6 @@ async fn download_file(
     .into())
 }
 
-fn parse_history_from(input: &str) -> Result<TdlibMessageId, String> {
-    if input == "0" {
-        Ok(TdlibMessageId(0))
-    } else {
-        input.parse()
-    }
-}
-
 fn reaction_type(
     emoji: Option<String>,
     custom_emoji_id: Option<i64>,
@@ -1035,29 +1017,6 @@ fn is_not_found(payload: &serde_json::Value) -> bool {
             || payload.get("message").and_then(|v| v.as_str()) == Some("Not Found"))
 }
 
-async fn get_message(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: &mut BufWriter<tokio::net::unix::OwnedWriteHalf>,
-    account: Option<u32>,
-    chat_id: i64,
-    message_id: TdlibMessageId,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let request = serde_json::json!({
-        "@type": "getMessage",
-        "chat_id": chat_id,
-        "message_id": message_id.0,
-    });
-    let response = send_tdlib_request_with_retry(reader, writer, account, request).await?;
-    if is_error_payload(&response) {
-        let error = response["message"].as_str().unwrap_or("unknown error");
-        return Err(format!("Failed to fetch message {message_id}: {error}").into());
-    }
-    if response["@type"] != "message" || response["id"] != message_id.0 {
-        return Err(format!("Unexpected response fetching message {message_id}").into());
-    }
-    Ok(response)
-}
-
 /// Keep TDLib fields intact for existing consumers while naming both ID spaces.
 fn message_json(mut message: serde_json::Value) -> serde_json::Value {
     if let Some(id) = message["id"].as_i64() {
@@ -1072,35 +1031,6 @@ fn message_json(mut message: serde_json::Value) -> serde_json::Value {
             serde_json::json!(TdlibMessageId(id).server_id().map(|id| id.0));
     }
     message
-}
-
-async fn resolve_chat(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: &mut BufWriter<tokio::net::unix::OwnedWriteHalf>,
-    account: Option<u32>,
-    chat: &str,
-) -> Result<i64, Box<dyn std::error::Error>> {
-    if let Ok(id) = chat.parse::<i64>() {
-        return Ok(id);
-    }
-
-    let username = chat.strip_prefix('@').unwrap_or(chat);
-    let payload = serde_json::json!({
-        "@type": "searchPublicChat",
-        "username": username,
-    });
-    let response = send_tdlib_request_with_retry(reader, writer, account, payload).await?;
-    if is_error_payload(&response) {
-        let message = response
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        return Err(format!("Failed to resolve chat '{}': {}", chat, message).into());
-    }
-    response
-        .get("id")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| format!("No id in searchPublicChat response for '{}'", chat).into())
 }
 
 #[derive(Default)]
@@ -1164,9 +1094,9 @@ impl NameCache {
                     format!("{first} {last}")
                 };
                 let handle = primary_username(&response);
-                format_display_name(ids::MtpUserId(user_id), handle, &full_name)
+                format_display_name(user_id, handle, &full_name)
             }
-            _ => format!("#{}", ids::MtpUserId(user_id)),
+            _ => format!("#{}", user_id),
         };
         self.users.insert(user_id, name.clone());
         name
@@ -1186,13 +1116,12 @@ impl NameCache {
             "@type": "getChat",
             "chat_id": chat_id,
         });
-        let mtp_peer: MtpPeerId = TdlibDialogId(chat_id).into();
         let name = match send_tdlib_request_with_retry(reader, writer, account, payload).await {
             Ok(response) if !is_error_payload(&response) => {
                 let title = response.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                format_display_name(&mtp_peer, None, title)
+                format_display_name(chat_id, None, title)
             }
-            _ => format!("#{mtp_peer}"),
+            _ => format!("#{chat_id}"),
         };
         self.chats.insert(chat_id, name.clone());
         name
@@ -1430,9 +1359,8 @@ fn format_message_human(
     let mut parts = Vec::new();
     let mut plain_parts = Vec::new();
 
-    let tdlib_id = TdlibMessageId(message.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
-    let mtp_id: MtpMessageId = tdlib_id.into();
-    let id_str = format!("#{mtp_id}");
+    let message_id = TdlibMessageId(message.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
+    let id_str = format!("#{message_id}");
     plain_parts.push(id_str.clone());
     if color {
         parts.push(format!("{ANSI_BOLD_CYAN}{id_str}{ANSI_RESET}"));
@@ -1499,7 +1427,7 @@ fn format_message_human(
         }
     }
 
-    if let Some(reply_id) = reply_target_mtp(message) {
+    if let Some(reply_id) = reply_target_id(message) {
         let reply_label = format!("reply to #{reply_id}");
         plain_parts.push(reply_label.clone());
         if color {
@@ -1534,7 +1462,7 @@ fn format_message_human(
         }
     }
 
-    let content = format_message_content(mtp_id, message.get("content"), color);
+    let content = format_message_content(message_id, message.get("content"), color);
     if content.is_empty() {
         header
     } else {
@@ -1558,10 +1486,8 @@ fn get_media_album_id(msg: &serde_json::Value) -> i64 {
 }
 
 /// If this message is an in-chat reply to another message, return the target's
-/// MTP id. Returns None for plain messages and for non-message reply targets
-/// (e.g. `messageReplyToStory`). The `message_id` in `reply_to` is in TDLib
-/// form (shifted), so convert it to the MTP id used everywhere else in output.
-fn reply_target_mtp(msg: &serde_json::Value) -> Option<MtpMessageId> {
+/// ID. Returns None for plain messages and non-message reply targets.
+fn reply_target_id(msg: &serde_json::Value) -> Option<TdlibMessageId> {
     let reply = msg.get("reply_to")?;
     if reply.get("@type").and_then(|v| v.as_str()) != Some("messageReplyToMessage") {
         return None;
@@ -1570,7 +1496,7 @@ fn reply_target_mtp(msg: &serde_json::Value) -> Option<MtpMessageId> {
         .get("message_id")
         .and_then(|v| v.as_i64())
         .filter(|&id| id != 0)?;
-    Some(TdlibMessageId(mid).into())
+    Some(TdlibMessageId(mid))
 }
 
 /// Build the trailing metadata segments shared by the compact `listen` line:
@@ -1588,7 +1514,7 @@ fn message_flag_segments(msg: &serde_json::Value) -> String {
     {
         segs.push("forwarded".to_string());
     }
-    if let Some(reply_id) = reply_target_mtp(msg) {
+    if let Some(reply_id) = reply_target_id(msg) {
         segs.push(format!("reply to #{reply_id}"));
     }
     let views = msg
@@ -1612,8 +1538,7 @@ fn message_flag_segments(msg: &serde_json::Value) -> String {
 /// sender_id) tuples, ordered by arrival.
 fn format_listen_album(buf: &[(serde_json::Value, i64, i64)]) -> String {
     let (first, chat_id, sender_id) = &buf[0];
-    let mtp: MtpMessageId =
-        TdlibMessageId(first.get("id").and_then(|v| v.as_i64()).unwrap_or(0)).into();
+    let message_id = TdlibMessageId(first.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
     let date = first.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
     let dt = Local
         .timestamp_opt(date, 0)
@@ -1624,8 +1549,7 @@ fn format_listen_album(buf: &[(serde_json::Value, i64, i64)]) -> String {
     let items: Vec<String> = buf
         .iter()
         .map(|(m, _, _)| {
-            let id: MtpMessageId =
-                TdlibMessageId(m.get("id").and_then(|v| v.as_i64()).unwrap_or(0)).into();
+            let id = TdlibMessageId(m.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
             format!("{} #{id}", content_type_label(m.get("content")))
         })
         .collect();
@@ -1645,7 +1569,7 @@ fn format_listen_album(buf: &[(serde_json::Value, i64, i64)]) -> String {
     {
         segs.push("forwarded".to_string());
     }
-    if let Some(reply_id) = reply_target_mtp(first) {
+    if let Some(reply_id) = reply_target_id(first) {
         segs.push(format!("reply to #{reply_id}"));
     }
     let views = buf
@@ -1678,7 +1602,7 @@ fn format_listen_album(buf: &[(serde_json::Value, i64, i64)]) -> String {
         format!("  {}", caption.replace('\n', " "))
     };
 
-    format!("#{mtp}  {dt}  chat {chat_id}  from #{sender_id}{flags}  {album_tag}{caption}")
+    format!("#{message_id}  {dt}  chat {chat_id}  from #{sender_id}{flags}  {album_tag}{caption}")
 }
 
 fn content_type_label(content: Option<&serde_json::Value>) -> &'static str {
@@ -1701,9 +1625,8 @@ fn format_album_human(messages: &[ResolvedMessage], color: bool) -> String {
     let mut parts = Vec::new();
     let mut plain_parts = Vec::new();
 
-    let tdlib_id = TdlibMessageId(first.msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
-    let mtp_id: MtpMessageId = tdlib_id.into();
-    let id_str = format!("#{mtp_id}");
+    let message_id = TdlibMessageId(first.msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
+    let id_str = format!("#{message_id}");
     plain_parts.push(id_str.clone());
     if color {
         parts.push(format!("{ANSI_BOLD_CYAN}{id_str}{ANSI_RESET}"));
@@ -1759,7 +1682,7 @@ fn format_album_human(messages: &[ResolvedMessage], color: bool) -> String {
         }
     }
 
-    if let Some(reply_id) = reply_target_mtp(&first.msg) {
+    if let Some(reply_id) = reply_target_id(&first.msg) {
         let reply_label = format!("reply to #{reply_id}");
         plain_parts.push(reply_label.clone());
         if color {
@@ -1803,10 +1726,9 @@ fn format_album_human(messages: &[ResolvedMessage], color: bool) -> String {
     let items: Vec<String> = messages
         .iter()
         .map(|m| {
-            let tdlib_id = TdlibMessageId(m.msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
-            let mtp_id: MtpMessageId = tdlib_id.into();
+            let message_id = TdlibMessageId(m.msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
             let label = content_type_label(m.msg.get("content"));
-            format!("{label} #{mtp_id}")
+            format!("{label} #{message_id}")
         })
         .collect();
     let album_tag = format!("[{}]", items.join(", "));
@@ -1848,7 +1770,7 @@ fn format_view_count(count: i64) -> String {
 }
 
 fn format_message_content(
-    message_id: MtpMessageId,
+    message_id: TdlibMessageId,
     content: Option<&serde_json::Value>,
     color: bool,
 ) -> String {
@@ -2081,30 +2003,14 @@ fn extract_downloadable_file(content: &serde_json::Value) -> Option<(i64, Option
     Some((id, name))
 }
 
-/// Shared stories name the poster by chat ID. Public story links name it by username.
 /// Story IDs are scoped to the poster and are never shifted like message IDs.
 async fn get_story_file(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut BufWriter<tokio::net::unix::OwnedWriteHalf>,
     account: Option<u32>,
-    reference: &serde_json::Value,
+    poster: i64,
+    story_id: i32,
 ) -> Result<(i64, Option<String>), Box<dyn std::error::Error>> {
-    let story_id = reference["story_id"]
-        .as_i64()
-        .filter(|&id| id > 0 && id <= i32::MAX as i64)
-        .ok_or("Missing or invalid story ID")?;
-    let poster = if reference["@type"] == "internalLinkTypeStory" {
-        let username = reference["story_poster_username"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("Missing story poster username")?;
-        resolve_chat(reader, writer, account, username).await?
-    } else {
-        reference["story_poster_chat_id"]
-            .as_i64()
-            .filter(|&id| id != 0)
-            .ok_or("Missing or invalid story poster chat ID")?
-    };
     let request = serde_json::json!({
         "@type": "getStory",
         "story_poster_chat_id": poster,
@@ -2437,7 +2343,7 @@ async fn cmd_listen(
 
         let sender_id = msg
             .get("sender_id")
-            .and_then(|s| s.get("user_id"))
+            .and_then(|s| s.get("user_id").or_else(|| s.get("chat_id")))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         if !from.is_empty() && !from.contains(&sender_id) {
@@ -2489,7 +2395,7 @@ async fn cmd_listen(
             continue;
         }
 
-        let mtp_id: MtpMessageId = TdlibMessageId(msg_id).into();
+        let message_id = TdlibMessageId(msg_id);
         let date = msg.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
         let dt = Local
             .timestamp_opt(date, 0)
@@ -2500,7 +2406,7 @@ async fn cmd_listen(
         let flags = message_flag_segments(msg);
         writeln!(
             out,
-            "#{mtp_id}  {dt}  chat {chat_id}  from #{sender_id}{flags}  {text}"
+            "#{message_id}  {dt}  chat {chat_id}  from #{sender_id}{flags}  {text}"
         )?;
         out.flush()?;
 
@@ -2562,12 +2468,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.listen.mark_read,
             config.mark_read,
         );
+        let (chats, from) = targets::listen_filters(&socket_path, account, chats, from).await?;
         return cmd_listen(
             &mut reader,
             &mut writer,
             account,
-            chats,
-            from,
+            &chats,
+            &from,
             *include_outgoing,
             *count,
             *timeout,
@@ -2687,42 +2594,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let mut resolver = Resolver {
+        reader: &mut reader,
+        writer: &mut writer,
+        account,
+    };
     if let Command::SearchChats { query, limit } = cli.command {
-        let server_payload = serde_json::json!({
-            "@type": "searchChatsOnServer",
-            "query": query,
-            "limit": limit,
-        });
-        let server_response =
-            send_tdlib_request_with_retry(&mut reader, &mut writer, account, server_payload)
-                .await?;
+        let exact = targets::is_exact_chat(&query);
+        let mut chat_ids = Vec::new();
+        if exact {
+            chat_ids.push(resolver.resolve(&query, None).await?.chat()?);
+        } else {
+            let server_payload = serde_json::json!({
+                "@type": "searchChatsOnServer",
+                "query": query,
+                "limit": limit,
+            });
+            let server_response =
+                send_tdlib_request_with_retry(&mut reader, &mut writer, account, server_payload)
+                    .await?;
 
-        let public_payload = serde_json::json!({
-            "@type": "searchPublicChats",
-            "query": query,
-        });
-        let public_response =
-            send_tdlib_request_with_retry(&mut reader, &mut writer, account, public_payload)
-                .await?;
+            let public_payload = serde_json::json!({
+                "@type": "searchPublicChats",
+                "query": query,
+            });
+            let public_response =
+                send_tdlib_request_with_retry(&mut reader, &mut writer, account, public_payload)
+                    .await?;
 
-        let mut seen = std::collections::HashSet::new();
-        let mut chat_ids: Vec<i64> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
 
-        for response in [&server_response, &public_response] {
-            if is_error_payload(response) {
-                continue;
-            }
-            if let Some(ids) = response.get("chat_ids").and_then(|v| v.as_array()) {
-                for id in ids {
-                    if let Some(id) = id.as_i64()
-                        && seen.insert(id)
-                    {
-                        chat_ids.push(id);
+            for response in [&server_response, &public_response] {
+                if is_error_payload(response) {
+                    continue;
+                }
+                if let Some(ids) = response.get("chat_ids").and_then(|v| v.as_array()) {
+                    for id in ids {
+                        if let Some(id) = id.as_i64()
+                            && seen.insert(id)
+                        {
+                            chat_ids.push(id);
+                        }
                     }
                 }
             }
         }
-
         chat_ids.truncate(limit as usize);
 
         for chat_id in chat_ids {
@@ -2734,6 +2650,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 send_tdlib_request_with_retry(&mut reader, &mut writer, account, chat_payload)
                     .await?;
             if is_error_payload(&chat_response) {
+                if exact {
+                    let error = chat_response["message"].as_str().unwrap_or("unknown error");
+                    return Err(format!("Failed to fetch chat {chat_id}: {error}").into());
+                }
                 continue;
             }
 
@@ -2741,7 +2661,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .get("title")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let mtp_peer: MtpPeerId = TdlibDialogId(chat_id).into();
 
             let (username, member_count, type_label) = match chat_response
                 .get("type")
@@ -2859,7 +2778,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => (None, None, None),
             };
 
-            let mut display = format_display_name(&mtp_peer, username.as_deref(), title);
+            let mut display = format_display_name(chat_id, username.as_deref(), title);
             if let Some(label) = type_label {
                 display.push_str(&format!(" [{label}]"));
             }
@@ -2914,52 +2833,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Command::Reaction { command } = cli.command {
-        let (
-            action,
-            chat,
-            message_id,
-            payload_type,
-            reaction_type,
-            is_big,
-            update_recent_reactions,
-        ) = match command {
+        let (action, reaction, payload_type, is_big, update_recent_reactions) = match command {
             ReactionCommand::Add {
-                chat,
-                message_id,
-                emoji,
-                custom_emoji_id,
+                reaction,
                 big,
                 no_update_recent,
             } => (
                 "add",
-                chat,
-                message_id,
+                reaction,
                 "addMessageReaction",
-                reaction_type(emoji, custom_emoji_id)?,
                 Some(big),
                 Some(!no_update_recent),
             ),
-            ReactionCommand::Remove {
-                chat,
-                message_id,
-                emoji,
-                custom_emoji_id,
-            } => (
-                "remove",
-                chat,
-                message_id,
-                "removeMessageReaction",
-                reaction_type(emoji, custom_emoji_id)?,
-                None,
-                None,
-            ),
+            ReactionCommand::Remove(reaction) => {
+                ("remove", reaction, "removeMessageReaction", None, None)
+            }
         };
-
-        let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
+        let ReactionArgs {
+            chat_or_link,
+            mut message_id,
+            mut emoji,
+            custom_emoji_id,
+        } = reaction;
+        // With a direct link the second positional argument is the emoji.
+        if emoji.is_none() && custom_emoji_id.is_none() {
+            if message_id
+                .as_deref()
+                .is_some_and(|arg| arg.parse::<TdlibMessageId>().is_ok() || targets::is_link(arg))
+            {
+                return Err("An emoji or --custom-emoji-id is required".into());
+            }
+            emoji = message_id.take();
+        }
+        let reaction_type = reaction_type(emoji, custom_emoji_id)?;
+        let target = resolver
+            .resolve(&chat_or_link, message_id.as_deref())
+            .await?
+            .message()?;
         let mut payload = serde_json::json!({
             "@type": payload_type,
-            "chat_id": chat_id,
-            "message_id": message_id.0,
+            "chat_id": target.chat_id,
+            "message_id": target.id.0,
             "reaction_type": reaction_type,
         });
         if let Some(is_big) = is_big {
@@ -2995,7 +2909,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         send_timeout,
     } = cli.command
     {
-        let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
+        let (chat_id, reply_to) = resolver
+            .resolve(&chat, reply_to.as_deref())
+            .await?
+            .chat_and_message()?;
 
         #[derive(Clone, Copy)]
         enum MediaType {
@@ -3172,8 +3089,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if no_wait {
             for &t in &temp_ids {
-                let mtp_id: MtpMessageId = TdlibMessageId(t).into();
-                println!("{mtp_id}");
+                println!("{}", TdlibMessageId(t));
             }
             return Ok(());
         }
@@ -3223,8 +3139,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.get_message.mark_read,
             config.mark_read,
         );
-        let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
-        let message = get_message(&mut reader, &mut writer, account, chat_id, message_id).await?;
+        let target = resolver
+            .resolve(&chat, message_id.as_deref())
+            .await?
+            .message()?;
+        let (chat_id, message_id) = (target.chat_id, target.id);
+        let message = resolver.fetch_message(target).await?;
         let mut reply = None;
         let mut reply_error = None;
         if with_reply && message["reply_to"]["@type"] == "messageReplyToMessage" {
@@ -3331,7 +3251,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("--after must not be later than --before".into());
         }
 
-        let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
+        let (chat_id, from) = match from.as_deref() {
+            Some("0") => (resolver.resolve(&chat, None).await?.chat()?, None),
+            cursor => resolver.resolve(&chat, cursor).await?.chat_and_message()?,
+        };
+        let from = from.unwrap_or(TdlibMessageId(0));
 
         let use_pager = !json && std::io::stdout().is_terminal();
         let mut pager_child = None;
@@ -3590,7 +3514,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Command::Download(DownloadArgs {
         chat_or_link,
-        message_id,
+        item,
         output,
         mark_read,
         no_mark_read,
@@ -3603,30 +3527,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         let mut read_target = None;
-        let (file_id, suggested_name) = if let Some(message_id) = message_id {
-            let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat_or_link).await?;
-            let message =
-                get_message(&mut reader, &mut writer, account, chat_id, message_id).await?;
-            if mark_read {
-                read_target = Some((chat_id, message_id));
+        let target = resolver.resolve(&chat_or_link, item.as_deref()).await?;
+        let (file_id, suggested_name) = match target {
+            Target::Chat(_) => {
+                return Err("Expected a message ID, story:ID, message link, or story link".into());
             }
-            let content = &message["content"];
-            if content["@type"] == "messageStory" {
-                get_story_file(&mut reader, &mut writer, account, content).await?
-            } else {
-                extract_downloadable_file(content).ok_or_else(|| {
-                    let label = content_type_label(Some(content));
-                    format!("Message {message_id} has no downloadable media ({label})")
-                })?
+            Target::Story(poster, story_id) => {
+                get_story_file(&mut reader, &mut writer, account, poster, story_id).await?
             }
-        } else {
-            let request = serde_json::json!({"@type": "getInternalLinkType", "link": chat_or_link});
-            let link =
-                send_tdlib_request_with_retry(&mut reader, &mut writer, account, request).await?;
-            if link["@type"] != "internalLinkTypeStory" {
-                return Err("Expected a chat and message ID or a Telegram story link (t.me/<username>/s/<id>)".into());
+            Target::Message(target) => {
+                let (chat_id, message_id) = (target.chat_id, target.id);
+                let message = resolver.fetch_message(target).await?;
+                if mark_read {
+                    read_target = Some((chat_id, message_id));
+                }
+                let content = &message["content"];
+                if content["@type"] == "messageStory" {
+                    let poster = content["story_poster_chat_id"]
+                        .as_i64()
+                        .filter(|&id| id != 0)
+                        .ok_or("Missing or invalid story poster chat ID")?;
+                    let story_id = targets::story_id(content["story_id"].as_i64().unwrap_or(0))?;
+                    get_story_file(&mut reader, &mut writer, account, poster, story_id).await?
+                } else {
+                    extract_downloadable_file(content).ok_or_else(|| {
+                        let label = content_type_label(Some(content));
+                        format!("Message {message_id} has no downloadable media ({label})")
+                    })?
+                }
             }
-            get_story_file(&mut reader, &mut writer, account, &link).await?
         };
 
         let show_progress = std::io::stderr().is_terminal();

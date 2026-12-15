@@ -6,13 +6,18 @@ pub struct TdlibMessageId(pub i64);
 
 impl TdlibMessageId {
     pub fn server_id(self) -> Option<MtpMessageId> {
-        (self.0 > 0 && self.0 % (1 << 20) == 0).then(|| self.into())
+        (self.0 > 0 && self.0 % (1 << 20) == 0 && self.0 >> 20 <= i32::MAX as i64)
+            .then(|| self.into())
     }
 }
 
 impl fmt::Display for TdlibMessageId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tdlib:{}", self.0)
+        match self.server_id() {
+            Some(id) if id.0 % (1 << 20) == 0 => write!(f, "mtp:{id}"),
+            Some(id) => id.fmt(f),
+            None => write!(f, "tdlib:{}", self.0),
+        }
     }
 }
 
@@ -22,7 +27,11 @@ impl FromStr for TdlibMessageId {
     type Err = String;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let (kind, number) = input.split_once(':').unwrap_or(("auto", input));
+        let (default_kind, input) = match input.strip_prefix('#') {
+            Some(compact) => ("mtp", compact),
+            None => ("auto", input),
+        };
+        let (kind, number) = input.split_once(':').unwrap_or((default_kind, input));
         let id: i64 = number
             .parse()
             .map_err(|_| "expected a message ID, mtp:<id>, or tdlib:<id>".to_string())?;
@@ -45,63 +54,35 @@ pub struct TdlibDialogId(pub i64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MtpMessageId(pub i64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MtpUserId(pub i64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MtpBasicGroupId(pub i64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MtpChannelId(pub i64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MtpSecretChatId(pub i64);
-
-pub enum MtpPeerId {
-    User(MtpUserId),
-    BasicGroup(MtpBasicGroupId),
-    Channel(MtpChannelId),
-    SecretChat(MtpSecretChatId),
-}
-
 impl fmt::Display for MtpMessageId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        self.0.fmt(f)
     }
 }
 
-impl fmt::Display for MtpUserId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+/// Keep the sign and channel prefix so printed chat IDs can be used as input.
+impl TdlibDialogId {
+    pub fn looks_like_id(input: &str) -> bool {
+        input.starts_with(['#', '-', '+'])
+            || input.starts_with("tdlib:")
+            || (!input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 
-impl fmt::Display for MtpBasicGroupId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+impl FromStr for TdlibDialogId {
+    type Err = &'static str;
 
-impl fmt::Display for MtpChannelId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl fmt::Display for MtpSecretChatId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl fmt::Display for MtpPeerId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MtpPeerId::User(id) => write!(f, "{id}"),
-            MtpPeerId::BasicGroup(id) => write!(f, "{id}"),
-            MtpPeerId::Channel(id) => write!(f, "{id}"),
-            MtpPeerId::SecretChat(id) => write!(f, "{id}"),
-        }
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let number = input
+            .strip_prefix('#')
+            .or_else(|| input.strip_prefix("tdlib:"))
+            .unwrap_or(input);
+        number
+            .parse::<i64>()
+            .ok()
+            .filter(|&id| id != 0 && id.unsigned_abs() < 1 << 53)
+            .map(Self)
+            .ok_or("Expected a nonzero signed TDLib chat ID")
     }
 }
 
@@ -114,29 +95,6 @@ impl From<TdlibMessageId> for MtpMessageId {
 impl From<MtpMessageId> for TdlibMessageId {
     fn from(id: MtpMessageId) -> Self {
         TdlibMessageId(id.0 << 20)
-    }
-}
-
-const ZERO_CHANNEL_ID: i64 = -1_000_000_000_000;
-const ZERO_SECRET_CHAT_ID: i64 = -2_000_000_000_000;
-
-impl From<TdlibDialogId> for MtpPeerId {
-    fn from(id: TdlibDialogId) -> Self {
-        if id.0 > 0 {
-            MtpPeerId::User(MtpUserId(id.0))
-        } else if id.0 >= -999_999_999_999 {
-            MtpPeerId::BasicGroup(MtpBasicGroupId(-id.0))
-        } else {
-            let secret_chat_id = id.0 - ZERO_SECRET_CHAT_ID;
-            if secret_chat_id >= i32::MIN as i64
-                && secret_chat_id <= i32::MAX as i64
-                && secret_chat_id != 0
-            {
-                MtpPeerId::SecretChat(MtpSecretChatId(secret_chat_id))
-            } else {
-                MtpPeerId::Channel(MtpChannelId(ZERO_CHANNEL_ID - id.0))
-            }
-        }
     }
 }
 
@@ -186,37 +144,34 @@ mod tests {
     }
 
     #[test]
-    fn user_id_conversion() {
-        let tdlib = TdlibDialogId(12345);
-        let mtp: MtpPeerId = tdlib.into();
-        assert!(matches!(mtp, MtpPeerId::User(MtpUserId(12345))));
+    fn printed_chat_ids_keep_their_peer_type() {
+        for id in [
+            12345_i64,
+            -12345,
+            -1_000_000_012_345,
+            -2_000_000_000_000 + 42,
+        ] {
+            for input in [id.to_string(), format!("#{id}"), format!("tdlib:{id}")] {
+                assert!(TdlibDialogId::looks_like_id(&input));
+                assert_eq!(input.parse::<TdlibDialogId>().unwrap().0, id);
+            }
+        }
+        for invalid in ["", "0", "tdlib:0", "#", "tdlib:foo", "9223372036854775807"] {
+            assert!(invalid.parse::<TdlibDialogId>().is_err());
+        }
     }
 
     #[test]
-    fn basic_group_id_conversion() {
-        let tdlib = TdlibDialogId(-12345);
-        let mtp: MtpPeerId = tdlib.into();
-        assert!(matches!(mtp, MtpPeerId::BasicGroup(MtpBasicGroupId(12345))));
-    }
-
-    #[test]
-    fn channel_id_conversion() {
-        let tdlib = TdlibDialogId(-1_000_000_012_345);
-        let mtp: MtpPeerId = tdlib.into();
-        assert!(matches!(mtp, MtpPeerId::Channel(MtpChannelId(12345))));
-    }
-
-    #[test]
-    fn secret_chat_id_conversion() {
-        let tdlib = TdlibDialogId(-2_000_000_000_000 + 42);
-        let mtp: MtpPeerId = tdlib.into();
-        assert!(matches!(mtp, MtpPeerId::SecretChat(MtpSecretChatId(42))));
-    }
-
-    #[test]
-    fn display_formatting() {
-        assert_eq!(format!("{}", MtpMessageId(42)), "42");
-        assert_eq!(format!("{}", MtpPeerId::User(MtpUserId(123))), "123");
-        assert_eq!(format!("{}", MtpPeerId::Channel(MtpChannelId(456))), "456");
+    fn printed_message_ids_round_trip_even_when_ambiguous_or_local() {
+        for raw in [42 << 20, 1 << 40, 123, 3651141633, 1 << 52] {
+            let id = TdlibMessageId(raw);
+            for text in [id.to_string(), format!("#{id}")] {
+                assert_eq!(text.parse::<TdlibMessageId>(), Ok(id));
+            }
+        }
+        assert_eq!(
+            "#1048576".parse::<TdlibMessageId>(),
+            Ok(TdlibMessageId(1 << 40))
+        );
     }
 }
