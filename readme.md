@@ -116,19 +116,28 @@ tdctl listen --chat -100123 --count 1 --timeout 30 # wait for one msg, then exit
 
 #### `download`
 
-Download media from a message to a file. Works for photos, videos, documents,
-audio, animations, voice/video notes, and stickers.
+Download photos, videos, documents, audio, animations, voice/video notes,
+stickers, and shared stories. You can also download a story directly by link.
 
 ```
 tdctl download [OPTIONS] <CHAT> <MESSAGE_ID>
+tdctl download [OPTIONS] <STORY_LINK>
 ```
 
 `<CHAT>` is a numeric chat ID or `@username`. `<MESSAGE_ID>` is the compact message
 ID printed by `get-history`; raw TDLib message IDs emitted by JSON output are also
 accepted.
 
+For a shared story (`messageStory`), use the chat and message ID where you
+received it. For a public story link, pass the URL on its own. Both forms
+fetch the video or the largest photo available to the selected account.
+If Telegram cannot return the story, the command exits without writing a file.
+Read flags apply only to the message that shared the story. The command
+never calls `openStory`.
+
 - `-o, --output <PATH>` — Where to write the file. If `PATH` is an existing
-  directory, the media is saved inside it under its original file name. Use `-`
+  directory, the media is saved inside it under its original file name.
+  Stories use `story_<poster_chat_id>_<story_id>.mp4` or `.jpg`. Use `-`
   to stream the raw bytes to stdout. If omitted, the file is downloaded into
   TDLib's cache and its path is printed.
 - `--mark-read` / `--no-mark-read` — Mark the message as read on the server, or
@@ -144,6 +153,8 @@ tdctl download @user 185 -o ./photo.jpg
 tdctl download @user 185 -o ~/Downloads/   # keep the original file name
 tdctl download @user 185 -o - > image.jpg  # stream bytes to a file
 tdctl download @user 185                    # just print the cache path
+tdctl download @user 186 --no-mark-read -o ./story.mp4
+tdctl download https://t.me/example/s/17 -o ~/Downloads/
 ```
 
 #### `send-message`

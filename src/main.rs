@@ -218,28 +218,8 @@ enum Command {
         till_date: Option<i64>,
     },
 
-    /// Download media from a message to a file
-    Download {
-        /// Chat ID or @username
-        #[arg(allow_hyphen_values = true)]
-        chat: String,
-
-        /// Compact or raw message ID; use mtp:<id> or tdlib:<id> to be explicit
-        message_id: TdlibMessageId,
-
-        /// Output path: a file, a directory, or "-" for stdout.
-        /// Defaults to printing the downloaded file's cache path.
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-
-        /// Mark the message as read on the server (overrides config)
-        #[arg(long = "mark-read", overrides_with = "no_mark_read")]
-        mark_read: bool,
-
-        /// Do not mark the message as read (overrides config)
-        #[arg(long = "no-mark-read", overrides_with = "mark_read")]
-        no_mark_read: bool,
-    },
+    /// Download media from a message (including a shared story) or a story link
+    Download(DownloadArgs),
 
     /// Stream new incoming messages in real time (TDLib updateNewMessage).
     /// The socket server already broadcasts every TDLib update to all clients;
@@ -278,6 +258,32 @@ enum Command {
         #[arg(long = "no-mark-read", overrides_with = "mark_read")]
         no_mark_read: bool,
     },
+}
+
+#[derive(clap::Args)]
+#[command(
+    override_usage = "tdctl download [OPTIONS] <CHAT> <MESSAGE_ID>\n       tdctl download [OPTIONS] <STORY_LINK>"
+)]
+struct DownloadArgs {
+    /// Chat ID or @username, or a t.me/<username>/s/<id> story link on its own
+    #[arg(allow_hyphen_values = true)]
+    chat_or_link: String,
+
+    /// Compact or raw message ID (mtp:<id> or tdlib:<id> accepted). Omit for a story link
+    message_id: Option<TdlibMessageId>,
+
+    /// Output path: a file, a directory, or "-" for stdout.
+    /// Defaults to printing the downloaded file's cache path.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// Mark the message as read on the server (overrides config)
+    #[arg(long = "mark-read", overrides_with = "no_mark_read")]
+    mark_read: bool,
+
+    /// Do not mark the message as read (overrides config)
+    #[arg(long = "no-mark-read", overrides_with = "mark_read")]
+    no_mark_read: bool,
 }
 
 #[derive(Subcommand)]
@@ -1684,6 +1690,7 @@ fn content_type_label(content: Option<&serde_json::Value>) -> &'static str {
         "messageVideo" => "Video",
         "messageDocument" => "Document",
         "messageAudio" => "Audio",
+        "messageStory" => "Story",
         _ => "Media",
     }
 }
@@ -1866,6 +1873,7 @@ fn format_message_content(
             let ft = content.get("text").unwrap_or(&serde_json::Value::Null);
             format_formatted_text(ft, color)
         }
+        "messageStory" => color_tag(&format!("[Story {id}]")),
         "messagePhoto" => {
             let caption = format_caption(content, color);
             let tag = color_tag(&format!("[Photo {id}]"));
@@ -2022,10 +2030,21 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Photos come in several sizes. Select the largest by pixel area.
+fn largest_photo_file(photo: &serde_json::Value) -> Option<&serde_json::Value> {
+    photo["sizes"]
+        .as_array()?
+        .iter()
+        .filter(|size| size["photo"]["id"].as_i64().is_some_and(|id| id > 0))
+        .max_by_key(|size| {
+            size["width"].as_i64().unwrap_or(0) * size["height"].as_i64().unwrap_or(0)
+        })?
+        .get("photo")
+}
+
 /// Locate the downloadable file inside a message's content, returning its TDLib
 /// file id and the original file name when the media type carries one.
-fn extract_downloadable_file(content: Option<&serde_json::Value>) -> Option<(i64, Option<String>)> {
-    let content = content?;
+fn extract_downloadable_file(content: &serde_json::Value) -> Option<(i64, Option<String>)> {
     let named = |obj: &serde_json::Value| -> Option<String> {
         obj.get("file_name")
             .and_then(|v| v.as_str())
@@ -2035,16 +2054,7 @@ fn extract_downloadable_file(content: Option<&serde_json::Value>) -> Option<(i64
 
     let (file, name): (&serde_json::Value, Option<String>) =
         match content.get("@type").and_then(|v| v.as_str())? {
-            "messagePhoto" => {
-                // Photos come in several sizes; pick the largest by pixel area.
-                let sizes = content.get("photo")?.get("sizes")?.as_array()?;
-                let largest = sizes.iter().max_by_key(|s| {
-                    let w = s.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let h = s.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-                    w * h
-                })?;
-                (largest.get("photo")?, None)
-            }
+            "messagePhoto" => (largest_photo_file(&content["photo"])?, None),
             "messageVideo" => {
                 let v = content.get("video")?;
                 (v.get("video")?, named(v))
@@ -2069,6 +2079,80 @@ fn extract_downloadable_file(content: Option<&serde_json::Value>) -> Option<(i64
 
     let id = file.get("id").and_then(|v| v.as_i64())?;
     Some((id, name))
+}
+
+/// Shared stories name the poster by chat ID. Public story links name it by username.
+/// Story IDs are scoped to the poster and are never shifted like message IDs.
+async fn get_story_file(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut BufWriter<tokio::net::unix::OwnedWriteHalf>,
+    account: Option<u32>,
+    reference: &serde_json::Value,
+) -> Result<(i64, Option<String>), Box<dyn std::error::Error>> {
+    let story_id = reference["story_id"]
+        .as_i64()
+        .filter(|&id| id > 0 && id <= i32::MAX as i64)
+        .ok_or("Missing or invalid story ID")?;
+    let poster = if reference["@type"] == "internalLinkTypeStory" {
+        let username = reference["story_poster_username"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing story poster username")?;
+        resolve_chat(reader, writer, account, username).await?
+    } else {
+        reference["story_poster_chat_id"]
+            .as_i64()
+            .filter(|&id| id != 0)
+            .ok_or("Missing or invalid story poster chat ID")?
+    };
+    let request = serde_json::json!({
+        "@type": "getStory",
+        "story_poster_chat_id": poster,
+        "story_id": story_id,
+        "only_local": false,
+    });
+    let story = send_tdlib_request_with_retry(reader, writer, account, request).await?;
+    if is_not_found(&story) {
+        return Err(
+            format!("Story {story_id} from chat {poster} not found (it may have expired)").into(),
+        );
+    }
+    if is_error_payload(&story) {
+        let error = story["message"].as_str().unwrap_or("unknown error");
+        return Err(format!("Failed to fetch story {story_id} from chat {poster}: {error}").into());
+    }
+    if story["@type"] != "story" || story["poster_chat_id"] != poster || story["id"] != story_id {
+        return Err(
+            format!("Unexpected response fetching story {story_id} from chat {poster}").into(),
+        );
+    }
+    let content = &story["content"];
+    let kind = content["@type"].as_str().unwrap_or("missing content");
+    let (file_id, extension) = match kind {
+        "storyContentPhoto" => (
+            largest_photo_file(&content["photo"]).and_then(|file| file["id"].as_i64()),
+            "jpg",
+        ),
+        "storyContentVideo" => (
+            ["video", "alternative_video"]
+                .into_iter()
+                .find_map(|key| content[key]["video"]["id"].as_i64().filter(|&id| id > 0)),
+            "mp4",
+        ),
+        _ => {
+            return Err(format!(
+                "Unsupported content for story {story_id} from chat {poster} ({kind})"
+            )
+            .into());
+        }
+    };
+    let file_id = file_id.ok_or_else(|| {
+        format!("Story {story_id} from chat {poster} has no downloadable media ({kind})")
+    })?;
+    Ok((
+        file_id,
+        Some(format!("story_{poster}_{story_id}.{extension}")),
+    ))
 }
 
 /// Render a download progress line and its integer percent from a TDLib `file`.
@@ -2453,7 +2537,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::SearchChats { .. } => (None, Envelope::Tdlib),
         Command::ListAccounts => (None, Envelope::Tdesktop),
         Command::Export { .. } => (None, Envelope::Tdesktop),
-        Command::Download { .. } => (None, Envelope::Tdlib),
+        Command::Download(_) => (None, Envelope::Tdlib),
         Command::Listen { .. } => (None, Envelope::Tdlib),
     };
 
@@ -3504,13 +3588,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if let Command::Download {
-        chat,
+    if let Command::Download(DownloadArgs {
+        chat_or_link,
         message_id,
         output,
         mark_read,
         no_mark_read,
-    } = cli.command
+    }) = cli.command
     {
         let mark_read = resolve_mark_read(
             flag_tristate(mark_read, no_mark_read),
@@ -3518,15 +3602,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.mark_read,
         );
 
-        let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat).await?;
-        let tdlib_message_id = message_id;
-        let message = get_message(&mut reader, &mut writer, account, chat_id, message_id).await?;
-
-        let (file_id, suggested_name) = extract_downloadable_file(message.get("content"))
-            .ok_or_else(|| {
-                let label = content_type_label(message.get("content"));
-                format!("Message {message_id} has no downloadable media ({label})")
-            })?;
+        let mut read_target = None;
+        let (file_id, suggested_name) = if let Some(message_id) = message_id {
+            let chat_id = resolve_chat(&mut reader, &mut writer, account, &chat_or_link).await?;
+            let message =
+                get_message(&mut reader, &mut writer, account, chat_id, message_id).await?;
+            if mark_read {
+                read_target = Some((chat_id, message_id));
+            }
+            let content = &message["content"];
+            if content["@type"] == "messageStory" {
+                get_story_file(&mut reader, &mut writer, account, content).await?
+            } else {
+                extract_downloadable_file(content).ok_or_else(|| {
+                    let label = content_type_label(Some(content));
+                    format!("Message {message_id} has no downloadable media ({label})")
+                })?
+            }
+        } else {
+            let request = serde_json::json!({"@type": "getInternalLinkType", "link": chat_or_link});
+            let link =
+                send_tdlib_request_with_retry(&mut reader, &mut writer, account, request).await?;
+            if link["@type"] != "internalLinkTypeStory" {
+                return Err("Expected a chat and message ID or a Telegram story link (t.me/<username>/s/<id>)".into());
+            }
+            get_story_file(&mut reader, &mut writer, account, &link).await?
+        };
 
         let show_progress = std::io::stderr().is_terminal();
         let file = download_file(&mut reader, &mut writer, account, file_id, show_progress).await?;
@@ -3575,7 +3676,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::path::Path::new(local_path)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| message_id.to_string())
+                        .unwrap_or_else(|| file_id.to_string())
                 });
                 out.join(name)
             } else {
@@ -3589,15 +3690,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{local_path}");
         }
 
-        if mark_read {
-            mark_messages_read(
-                &mut reader,
-                &mut writer,
-                account,
-                chat_id,
-                &[tdlib_message_id.0],
-            )
-            .await?;
+        if let Some((chat_id, message_id)) = read_target {
+            mark_messages_read(&mut reader, &mut writer, account, chat_id, &[message_id.0]).await?;
         }
 
         return Ok(());

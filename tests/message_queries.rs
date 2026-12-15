@@ -50,6 +50,10 @@ fn message(id: i64, date: i64) -> Value {
 
 /// Exercise the real CLI/socket boundary with small, exclusive history pages.
 async fn server(messages: Vec<Value>, reply: Value) -> Server {
+    server_with_responses(messages, json!({"getRepliedMessage": reply})).await
+}
+
+async fn server_with_responses(messages: Vec<Value>, responses: Value) -> Server {
     let dir = TempDir::new().unwrap();
     let socket = dir.path().join("tdctl.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -59,7 +63,7 @@ async fn server(messages: Vec<Value>, reply: Value) -> Server {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let messages = messages.clone();
-            let reply = reply.clone();
+            let responses = responses.clone();
             let recorded = recorded.clone();
             tokio::spawn(async move {
                 let (rd, mut wr) = stream.into_split();
@@ -79,7 +83,6 @@ async fn server(messages: Vec<Value>, reply: Value) -> Server {
                             .find(|m| m["id"] == request["message_id"])
                             .cloned()
                             .unwrap_or_else(missing),
-                        "getRepliedMessage" => reply.clone(),
                         "getChatMessageByDate" => messages
                             .iter()
                             .find(|m| m["date"].as_i64() <= request["date"].as_i64())
@@ -100,7 +103,7 @@ async fn server(messages: Vec<Value>, reply: Value) -> Server {
                             json!({"@type": "ok"})
                         }
                         "sendMessage" => json!({"@type": "message", "id": 100_i64 << 20}),
-                        _ => missing(),
+                        method => responses.get(method).cloned().unwrap_or_else(missing),
                     };
                     response["@extra"] = request["@extra"].clone();
                     let response = json!({"type": "tdlib", "payload": response});
@@ -134,6 +137,166 @@ fn rows(output: &Output) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn shared_story() -> Value {
+    json!({
+        "@type": "message", "id": 42_i64 << 20, "chat_id": 777,
+        "content": {
+            "@type": "messageStory", "story_poster_chat_id": -1001234567890_i64,
+            "story_id": 17, "via_mention": false
+        }
+    })
+}
+
+async fn story_server(content: Value) -> (Server, TempDir) {
+    let cache = TempDir::new().unwrap();
+    let file = cache.path().join("media");
+    std::fs::write(&file, b"media").unwrap();
+    let responses = json!({
+        "getInternalLinkType": {
+            "@type": "internalLinkTypeStory", "story_poster_username": "example", "story_id": 17
+        },
+        "searchPublicChat": {"@type": "chat", "id": -1001234567890_i64},
+        "getStory": {
+            "@type": "story", "poster_chat_id": -1001234567890_i64, "id": 17,
+            "content": content
+        },
+        "downloadFile": {
+            "@type": "file", "id": 52, "size": 5,
+            "local": {"is_downloading_completed": true, "path": file}
+        }
+    });
+    let server = server_with_responses(vec![shared_story()], responses).await;
+    (server, cache)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_story_uses_poster_and_unshifted_id_but_reads_only_the_message() {
+    let (server, _cache) = story_server(json!({
+        "@type": "storyContentVideo",
+        "video": {"video": {"id": 52}, "thumbnail": {"file": {"id": 13}}},
+        "alternative_video": {"video": {"id": 51}}
+    }))
+    .await;
+    let output = server.run(&["download", "777", "42", "--mark-read", "-o", "-"]);
+    success(&output);
+    assert_eq!(output.stdout, b"media");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r["@type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["getMessage", "getStory", "downloadFile", "viewMessages"]
+    );
+    assert_eq!(requests[1]["story_poster_chat_id"], -1001234567890_i64);
+    assert!(requests[1].get("chat_id").is_none());
+    assert_eq!(requests[1]["story_id"], 17);
+    assert_eq!(requests[1]["only_local"], false);
+    assert_eq!(requests[2]["file_id"], 52);
+    assert_eq!(requests[3]["chat_id"], 777);
+    assert_eq!(requests[3]["message_ids"], json!([42_i64 << 20]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn story_link_downloads_largest_photo_without_opening_or_marking_read() {
+    let (server, _cache) = story_server(json!({
+        "@type": "storyContentPhoto", "photo": {"sizes": [
+            {"width": 720, "height": 1280, "photo": {"id": 52}},
+            {"width": 150, "height": 150, "photo": {"id": 11}}
+        ]}
+    }))
+    .await;
+    let link = "https://t.me/example/s/17";
+    let dir = server.dir.path();
+    let output = server.run(&["download", link, "-o", dir.to_str().unwrap()]);
+    success(&output);
+    let path = dir.join("story_-1001234567890_17.jpg");
+    assert_eq!(std::fs::read(&path).unwrap(), b"media");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        path.to_str().unwrap()
+    );
+    assert_eq!(server.requests("getInternalLinkType")[0]["link"], link);
+    assert_eq!(
+        server.requests("searchPublicChat")[0]["username"],
+        "example"
+    );
+    assert_eq!(
+        server.requests("getStory")[0]["story_poster_chat_id"],
+        -1001234567890_i64
+    );
+    assert_eq!(server.requests("getStory")[0]["story_id"], 17);
+    assert_eq!(server.requests("downloadFile")[0]["file_id"], 52);
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_story_falls_back_to_alternative_video_and_respects_no_mark_read() {
+    let (server, _cache) = story_server(json!({
+        "@type": "storyContentVideo", "alternative_video": {"video": {"id": 52}}
+    }))
+    .await;
+    let output = server.run(&["download", "777", "tdlib:44040192", "--no-mark-read"]);
+    success(&output);
+    assert_eq!(server.requests("downloadFile")[0]["file_id"], 52);
+    assert!(server.requests("viewMessages").is_empty());
+    assert!(server.requests("openStory").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_or_wrong_stories_never_download_or_mark_read() {
+    for (story, reason) in [
+        (missing(), "may have expired"),
+        (
+            json!({"@type": "error", "code": 400, "message": "CHANNEL_PRIVATE"}),
+            "CHANNEL_PRIVATE",
+        ),
+        (
+            json!({"@type": "story", "poster_chat_id": 777, "id": 17,
+                "content": {"@type": "storyContentVideo", "video": {"video": {"id": 52}}}}),
+            "Unexpected response",
+        ),
+        (
+            json!({"@type": "story", "poster_chat_id": -1001234567890_i64, "id": 17,
+                "content": {"@type": "storyContentLive"}}),
+            "storyContentLive",
+        ),
+        (
+            json!({"@type": "story", "poster_chat_id": -1001234567890_i64, "id": 17,
+                "content": {"@type": "storyContentVideo", "video": {"thumbnail": {"file": {"id": 13}}}}}),
+            "no downloadable media",
+        ),
+    ] {
+        let server = server_with_responses(vec![shared_story()], json!({"getStory": story})).await;
+        let output = server.run(&["download", "777", "42", "--mark-read", "-o", "-"]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_story_references_and_non_story_links_stop_before_lookup() {
+    let mut message = shared_story();
+    message["content"]["story_poster_chat_id"] = Value::Null;
+    let server = server_with_responses(
+        vec![message],
+        json!({"getInternalLinkType": {"@type": "internalLinkTypeMessage"}}),
+    )
+    .await;
+    let output = server.run(&["download", "777", "42"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("story poster chat ID"));
+    let output = server.run(&["download", "https://t.me/example/17"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("story link"));
+    assert!(server.requests("getStory").is_empty());
+    assert!(server.requests("downloadFile").is_empty());
+    assert!(server.requests("viewMessages").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
